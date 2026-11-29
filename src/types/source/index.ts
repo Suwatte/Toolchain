@@ -9,5 +9,6 @@ export * from "./tag";
 export * from "./updates";
 export * from "./source";
 export * from "./filter";
+export * from "./search";
 export * from "./form";
 export * from "./image";

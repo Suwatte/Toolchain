@@ -58,6 +58,8 @@ export type SearchRequest<T extends FilterSchema = FilterSchema> = {
   query?: string;
   sort?: SortSelection;
   filters?: PopulatedFilters<T>;
+  /** The scope to search, from `getSearchScopes`. Missing means the default scope. */
+  scopeId?: string;
 };
 
 export type SortSelection = {

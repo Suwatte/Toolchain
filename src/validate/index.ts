@@ -140,6 +140,7 @@ export const SearchRequestSchema = z.object({
   query: z.string().optional(),
   sort: SortSelectionSchema.optional(),
   filters: z.record(z.unknown()).optional(),
+  scopeId: NonEmptyStringSchema.optional(),
 });
 
 // Chapter
@@ -434,6 +435,10 @@ export const ItemListDestinationSchema = propWrapper("list", ItemListRequestSche
   nullableTitle: true,
 });
 
+export const SearchDestinationSchema = propWrapper("search", SearchRequestSchema, {
+  nullableTitle: true,
+});
+
 export const NoDestinationSchema = z.object({
   empty: z.object({
     props: z.object({}),
@@ -446,6 +451,7 @@ export const DestinationSchema = z.union([
   ItemPageDestinationSchema,
   ChapterDestinationSchema,
   ItemListDestinationSchema,
+  SearchDestinationSchema,
   NoDestinationSchema,
 ]);
 
@@ -813,6 +819,8 @@ export const DelegateSchema = z.object({
   getSearchResults: FunctionSchema,
   getSortOptions: FunctionSchema.optional(),
   getSearchFilters: FunctionSchema.optional(),
+  getSearchScopes: FunctionSchema.optional(),
+  getSearchOptions: FunctionSchema.optional(),
   getCustomFeeds: FunctionSchema.optional(),
   getSettingsPage: FunctionSchema.optional(),
   getSetupState: FunctionSchema.optional(),
@@ -930,12 +938,77 @@ export const SetupStateSchema = z.object({
   message: z.string().optional(),
 });
 
+/** Adds an issue for each repeated id, at its path. */
+const flagDuplicateIds = (
+  ids: string[],
+  path: (index: number) => (string | number)[],
+  label: string,
+  ctx: z.RefinementCtx,
+) => {
+  const seen = new Set<string>();
+  ids.forEach((id, index) => {
+    if (seen.has(id)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Duplicate ${label} id "${id}"`, path: path(index) });
+    }
+    seen.add(id);
+  });
+};
+
+export const SearchScopeSchema = z.object({
+  id: NonEmptyStringSchema,
+  title: TitleSchema,
+  supportsQuery: z.boolean().optional(),
+  setupState: SetupStateSchema.optional(),
+});
+
+export const SearchScopesSchema = z
+  .object({
+    defaultScopeId: NonEmptyStringSchema,
+    scopes: NonEmptyArray(SearchScopeSchema),
+  })
+  .superRefine((value, ctx) => {
+    flagDuplicateIds(value.scopes.map((scope) => scope.id), (index) => ["scopes", index, "id"], "scope", ctx);
+    const fallback = value.scopes.find((scope) => scope.id === value.defaultScopeId);
+    if (!fallback) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "defaultScopeId must name one of the scopes", path: ["defaultScopeId"] });
+    } else if (fallback.supportsQuery === false) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "The default scope must support a query", path: ["defaultScopeId"] });
+    }
+  });
+
+export const SearchOptionsSchema = z
+  .object({
+    filters: z.array(SearchFilterSchema).optional(),
+    sortOptions: SortOptionsSchema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    const filters = value.filters ?? [];
+    flagDuplicateIds(filters.map((filter) => filter.id), (index) => ["filters", index, "id"], "filter", ctx);
+    filters.forEach((filter, index) => {
+      const kind = filter.kind as Record<string, { props: unknown }>;
+      const options = (kind.picker?.props ?? (kind.select?.props as { options?: unknown })?.options) as
+        | { id: string }[]
+        | undefined;
+      if (options) {
+        flagDuplicateIds(options.map((option) => option.id), (option) => ["filters", index, "kind", "options", option], "option", ctx);
+      }
+    });
+    flagDuplicateIds(
+      (value.sortOptions?.options ?? []).map((option) => option.id),
+      (index) => ["sortOptions", "options", index, "id"],
+      "sort option",
+      ctx,
+    );
+  });
+
 export const DelegateResultSchemaMap = {
   getConfiguration: SourceConfigurationSchema,
   getHomePage: HomePageSchema,
   getSearchResults: PagedItemListSchema,
   getSortOptions: SortOptionsSchema,
   getSearchFilters: NonEmptyArray(SearchFilterSchema),
+  getSearchScopes: SearchScopesSchema,
+  getSearchOptions: SearchOptionsSchema,
   getCustomFeeds: SourceFeedArraySchema,
   getSettingsPage: z.union([UIFormSchema, z.null()]),
   getSetupState: SetupStateSchema,

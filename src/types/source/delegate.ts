@@ -16,6 +16,7 @@ import {
 import { HomePage, ItemPageResponse, SourceFeed } from "./page";
 import { SourceConfiguration } from "./configuration";
 import { SearchFilter } from "./filter";
+import { SearchOptions, SearchScopes } from "./search";
 import { PopulatedForm, UIForm as UIForm } from "./form";
 import { Redraw, RedrawImageRequest } from "./image";
 import { NetworkRequest } from "../networking";
@@ -58,8 +59,19 @@ export interface Delegate {
     request: SearchRequest,
     page: number,
   ): Promise<PagedItemList>;
+  /** Sorts for search and lists. Apps that support scopes use `getSearchOptions` for search instead. */
   getSortOptions?(): Promise<SortOptions>;
+  /** Search filters. Apps that support scopes use `getSearchOptions` instead. */
   getSearchFilters?(): Promise<SearchFilter[]>;
+  /**
+   * The places the source can search, such as series and stacks. Keep it
+   * quick: the app calls it when search opens, before any options load.
+   * Older app versions never call it and always search the default scope, so
+   * keep `getSearchFilters` and `getSortOptions` for them.
+   */
+  getSearchScopes?(): Promise<SearchScopes>;
+  /** The filters and sorts of one scope, loaded when that scope is first used. */
+  getSearchOptions?(scopeId: string): Promise<SearchOptions>;
   getCustomFeeds?(): Promise<SourceFeed[]>;
   getSettingsPage?(): Promise<UIForm | null>;
   onFormSubmitted?(id: string, data: PopulatedForm): Promise<void>;

@@ -1,5 +1,5 @@
 import { ChapterRequest } from "./chapter";
-import { ItemListRequest } from "./item";
+import { ItemListRequest, SearchRequest } from "./item";
 import { PropWrapper } from "../utils";
 
 /**
@@ -15,6 +15,7 @@ export type Destination =
   | ItemPageDestination
   | ChapterDestination
   | ItemListDestination
+  | SearchDestination
   | NoDestination;
 
 /**
@@ -40,6 +41,12 @@ export type ChapterDestination = PropWrapper<"chapter", ChapterRequest>;
  * Instructs the app to open a chapter with the provided item list request
  */
 export type ItemListDestination = PropWrapper<"list", ItemListRequest>;
+
+/**
+ * Instructs the app to open search results for the provided request, such as
+ * a genre in a scope. Older app versions can't open it.
+ */
+export type SearchDestination = PropWrapper<"search", SearchRequest>;
 
 export type NoDestination = PropWrapper<"empty", Record<string, never>>;
 
@@ -92,6 +99,18 @@ export function ItemListDestination(
 ): ItemListDestination {
   return {
     list: {
+      props,
+      title,
+    },
+  };
+}
+
+export function SearchDestination(
+  props: SearchRequest,
+  title: string | null = null,
+): SearchDestination {
+  return {
+    search: {
       props,
       title,
     },
