@@ -50,7 +50,7 @@ const loadSourceClass = (entryPath: string) => {
 /** The methods behind each catalog badge; any one of them is enough. */
 const CAPABILITY_METHODS: [CatalogCapability, string[]][] = [
   ["signIn", ["handleOAuthCallback", "clearAuthentication"]],
-  ["librarySync", ["synchronizeLibrary"]],
+  ["librarySync", ["synchronizeLibrary", "getLibrarySyncEntries"]],
   ["progressSync", ["getTrackEntryPage"]],
   ["resumesProgress", ["getContentProgress"]],
   ["novels", ["getChapterText"]],

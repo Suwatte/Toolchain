@@ -51,6 +51,44 @@ export type LibrarySyncResponse = {
   full: Item[];
 };
 
+/** One title in the user's tracker library, for a reviewed Library Sync. */
+export type LibrarySyncEntry = {
+  item: Item;
+  /** Leave it out when the tracker's status has no `TrackStatus`; the app then never changes the title's flag for it. */
+  status?: TrackStatus;
+  /** The tracker's own name for the status, such as "Considering". */
+  statusLabel?: string;
+  /** IDs the title has elsewhere, in the form other sources put in their endpoints, such as `anilist:42`. */
+  otherIds?: string[];
+  /** Other names of the title, used to suggest matches. */
+  otherTitles?: string[];
+};
+
+export type LibrarySyncEntries = {
+  entries: LibrarySyncEntry[];
+  /**
+   * False when entries were left out, such as titles a source setting hides.
+   * The app then never treats a missing title as removed from the tracker.
+   */
+  isComplete?: boolean;
+};
+
+/** A status the app asks the source to write for one title. */
+export type LibrarySyncChange = {
+  id: string;
+  status: TrackStatus;
+  /** Add the title to the tracker library when it isn't there; otherwise report it as failed. */
+  create: boolean;
+  /** Keep titles this adds private, where the tracker supports that. */
+  isPrivate: boolean;
+};
+
+export type LibrarySyncChangeResult = {
+  /** The IDs the tracker confirmed. */
+  applied: string[];
+  failed?: { id: string; reason?: string }[];
+};
+
 export interface Delegate {
   getConfiguration?(): SourceConfiguration;
   getHomePage?(): Promise<HomePage>;
@@ -136,6 +174,19 @@ export interface Delegate {
     added: string[],
     removed: string[],
   ): Promise<LibrarySyncResponse | null>;
+  /**
+   * The user's whole tracker library, read without changing anything. Apps
+   * that support it show a review of every difference before anything is
+   * written, and use it instead of `synchronizeLibrary`.
+   */
+  getLibrarySyncEntries?(): Promise<LibrarySyncEntries>;
+  /**
+   * Writes the statuses the user approved in a Library Sync review, reporting
+   * each title. Never delete tracker entries here.
+   */
+  applyLibrarySyncChanges?(
+    changes: LibrarySyncChange[],
+  ): Promise<LibrarySyncChangeResult>;
 
   // Events
   onContentsAddedToLibrary?(ids: string[]): Promise<void>;

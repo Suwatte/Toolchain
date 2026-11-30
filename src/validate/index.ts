@@ -665,6 +665,26 @@ export const LibrarySyncResponseSchema = z.object({
   full: z.array(ItemSchema),
 });
 
+export const LibrarySyncEntriesSchema = z.object({
+  entries: z.array(
+    z.object({
+      item: ItemSchema,
+      status: z.nativeEnum(TrackStatus).optional(),
+      statusLabel: z.string().optional(),
+      otherIds: z.array(z.string()).optional(),
+      otherTitles: z.array(z.string()).optional(),
+    }),
+  ),
+  isComplete: z.boolean().optional(),
+});
+
+export const LibrarySyncChangeResultSchema = z.object({
+  applied: z.array(z.string()),
+  failed: z
+    .array(z.object({ id: z.string(), reason: z.string().optional() }))
+    .optional(),
+});
+
 export const SortOptionsSchema = z.object({
   options: NonEmptyArray(LabeledOptionSchema),
   disableOrdering: z.boolean().optional(),
@@ -839,6 +859,8 @@ export const DelegateSchema = z.object({
   resolveAcquisition: FunctionSchema.optional(),
   getContentProgress: FunctionSchema.optional(),
   synchronizeLibrary: FunctionSchema.optional(),
+  getLibrarySyncEntries: FunctionSchema.optional(),
+  applyLibrarySyncChanges: FunctionSchema.optional(),
   onContentsAddedToLibrary: FunctionSchema.optional(),
   onContentsRemovedFromLibrary: FunctionSchema.optional(),
   onChaptersMarked: FunctionSchema.optional(),
@@ -1024,6 +1046,8 @@ export const DelegateResultSchemaMap = {
   redrawImage: z.union([RedrawSchema, z.null()]),
   getContentProgress: z.union([ContentProgressDataSchema, z.null()]),
   synchronizeLibrary: z.union([LibrarySyncResponseSchema, z.null()]),
+  getLibrarySyncEntries: LibrarySyncEntriesSchema,
+  applyLibrarySyncChanges: LibrarySyncChangeResultSchema,
   getTrackEntryPage: UIFormSchema,
 } satisfies Record<string, ZodTypeAny>;
 
