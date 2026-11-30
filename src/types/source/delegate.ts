@@ -62,6 +62,8 @@ export type LibrarySyncEntry = {
   otherIds?: string[];
   /** Other names of the title, used to suggest matches. */
   otherTitles?: string[];
+  /** The last chapter read on the tracker. Leave it out, or send 0, when none is recorded. */
+  lastReadChapter?: number;
 };
 
 export type LibrarySyncEntries = {
@@ -71,12 +73,23 @@ export type LibrarySyncEntries = {
    * The app then never treats a missing title as removed from the tracker.
    */
   isComplete?: boolean;
+  /**
+   * True when entries carry `lastReadChapter` and changes can move it. The app then offers to move
+   * the side that's behind forward: it marks chapters read, or asks the source to raise the tracker's.
+   */
+  tracksProgress?: boolean;
 };
 
 /** A status the app asks the source to write for one title. */
 export type LibrarySyncChange = {
   id: string;
-  status: TrackStatus;
+  /** Left out when the change only moves progress; keep the tracker's status. */
+  status?: TrackStatus;
+  /**
+   * Raise the tracker's progress to this chapter. Only sent to sources with `tracksProgress`.
+   * Never lower progress that is already further along.
+   */
+  lastReadChapter?: number;
   /** Add the title to the tracker library when it isn't there; otherwise report it as failed. */
   create: boolean;
   /** Keep titles this adds private, where the tracker supports that. */

@@ -370,3 +370,12 @@ test("getSetupState results are checked like other methods", async () => {
   const loose = wrapDelegateWithValidation({ getSetupState: async () => ({ ready: "no" }) });
   await assert.rejects(() => loose.getSetupState(), DelegateValidationError);
 });
+
+test("library sync entries may carry reading progress, never a negative one", () => {
+  const { validateDelegateMethodResult } = require("../dist/validate");
+  const entry = (lastReadChapter) => ({ item: { id: "1", title: "One", rating: 0 }, lastReadChapter });
+  const check = (value) => () => validateDelegateMethodResult("getLibrarySyncEntries", value, "test");
+
+  assert.doesNotThrow(check({ entries: [entry(12), entry(0), entry(undefined)], tracksProgress: true }));
+  assert.throws(check({ entries: [entry(-1)], tracksProgress: true }));
+});

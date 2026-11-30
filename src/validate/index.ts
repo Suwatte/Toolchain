@@ -673,9 +673,11 @@ export const LibrarySyncEntriesSchema = z.object({
       statusLabel: z.string().optional(),
       otherIds: z.array(z.string()).optional(),
       otherTitles: z.array(z.string()).optional(),
+      lastReadChapter: z.number().nonnegative().optional(),
     }),
   ),
   isComplete: z.boolean().optional(),
+  tracksProgress: z.boolean().optional(),
 });
 
 export const LibrarySyncChangeResultSchema = z.object({
