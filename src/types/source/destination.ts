@@ -44,7 +44,7 @@ export type ItemListDestination = PropWrapper<"list", ItemListRequest>;
 
 /**
  * Instructs the app to open search results for the provided request, such as
- * a genre in a scope. Older app versions can't open it.
+ * a genre in a scope. Older app versions open it in the default scope.
  */
 export type SearchDestination = PropWrapper<"search", SearchRequest>;
 
