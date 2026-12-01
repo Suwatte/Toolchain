@@ -571,6 +571,7 @@ export const UIButtonPropsSchema = z.object({
   systemImage: z.string().optional(),
   role: z.literal("destructive").optional(),
   confirmation: z.string().optional(),
+  state: z.enum(["on", "off"]).optional(),
 });
 
 export const UITextPropsSchema = z.object({
@@ -623,6 +624,7 @@ export const UIFormActionResultSchema = z.object({
     .refine((value) => /^https?:\/\//i.test(value), "openURL must be an http or https link.")
     .optional(),
   reload: z.boolean().optional(),
+  form: z.object({ id: NonEmptyStringSchema, title: TitleSchema, form: UIFormSchema }).optional(),
 });
 
 // Content + item/page
@@ -889,6 +891,7 @@ export const DelegateSchema = z.object({
   onFormAction: FunctionSchema.optional(),
   handleOAuthCallback: FunctionSchema.optional(),
   clearAuthentication: FunctionSchema.optional(),
+  refreshSession: FunctionSchema.optional(),
   getItemList: FunctionSchema,
   getItemPage: FunctionSchema.optional(),
   getPageSectionItems: FunctionSchema.optional(),
@@ -1077,6 +1080,7 @@ export const DelegateResultSchemaMap = {
   getSettingsPage: z.union([UIFormSchema, z.null()]),
   getSetupState: SetupStateSchema,
   onFormAction: z.union([UIFormActionResultSchema, z.null(), z.undefined()]),
+  refreshSession: z.boolean(),
   getItemList: PagedItemListSchema,
   getItemPage: ItemPageResponseSchema,
   getPageSectionItems: NonEmptyArray(ItemSchema),

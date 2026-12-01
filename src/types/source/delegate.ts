@@ -135,6 +135,15 @@ export interface Delegate {
   handleOAuthCallback?(response: string): Promise<void>;
   clearAuthentication?(): Promise<void>;
   /**
+   * Called when a method throws `new SourceError("authRequired")`, such as
+   * with an expired token. Refresh the login and return true, and the app
+   * runs the failed method once more; return false to show "Log In". Calls
+   * that fail together share one refresh. It's never called for itself,
+   * `handleOAuthCallback`, `clearAuthentication`, `getSettingsPage` or
+   * `getSetupState`.
+   */
+  refreshSession?(): Promise<boolean>;
+  /**
    * Called before the app browses or searches the source. While it returns
    * `{ ready: false }`, the source's home shows "Finish Setup" (with a link to
    * `getSettingsPage` when the source has one), and search and global search

@@ -113,6 +113,8 @@ export type UIButtonProps = {
   role?: "destructive";
   /** Asked before the action runs, such as "Log out of this account?". */
   confirmation?: string;
+  /** "on" draws a checkmark when the button is in a title's menu. */
+  state?: "on" | "off";
 };
 
 /**
@@ -238,8 +240,23 @@ export type UIFormActionResult = {
   message?: string;
   /** An http or https link to open. Other schemes are ignored. */
   openURL?: string;
-  /** Fetch the form again, such as after logging out. */
+  /**
+   * Fetch the form again, such as after logging out. From a title's menu,
+   * the title page reloads instead.
+   */
   reload?: boolean;
+  /**
+   * Opens another form in a sheet, such as a rating form. Its submits reach
+   * `onFormSubmitted` and its buttons `onFormAction`, under `form.id`.
+   * A message isn't shown when a form opens.
+   */
+  form?: UIFormPresentation;
+};
+
+export type UIFormPresentation = {
+  id: string;
+  title: string;
+  form: UIForm;
 };
 
 // -- Populated Form

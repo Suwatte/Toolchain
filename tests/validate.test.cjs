@@ -418,3 +418,17 @@ test("forms take buttons, text rows, subtitles and segmented pickers", () => {
   assert.doesNotThrow(() => result.parse({ message: "Connected", reload: true, openURL: "https://example.com" }));
   assert.throws(() => result.parse({ openURL: "tel:5551234" }));
 });
+
+test("sources throw typed errors the app reads by name and kind", () => {
+  const { SourceError } = require("../dist");
+  const error = new SourceError("rateLimited", "Slow down", { retryAfter: 30 });
+  assert.equal(error.name, "SourceError");
+  assert.equal(error.kind, "rateLimited");
+  assert.equal(error.retryAfter, 30);
+  assert.ok(error instanceof Error);
+
+  const { DelegateResultSchemaMap } = require("../dist/validate");
+  const form = { sections: [{ views: [{ toggle: { props: { id: "a", title: "A" } } }] }] };
+  assert.doesNotThrow(() => DelegateResultSchemaMap.onFormAction.parse({ form: { id: "rate", title: "Rate", form } }));
+  assert.throws(() => DelegateResultSchemaMap.onFormAction.parse({ form: { id: "", title: "Rate", form } }));
+});

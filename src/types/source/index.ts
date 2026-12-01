@@ -12,3 +12,4 @@ export * from "./filter";
 export * from "./search";
 export * from "./form";
 export * from "./image";
+export * from "./error";
