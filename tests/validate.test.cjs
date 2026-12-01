@@ -440,3 +440,12 @@ test("handleURL turns a link into a destination, for hosts the configuration lis
   assert.doesNotThrow(() => SourceConfigurationSchema.parse({ urlHosts: ["mangadex.org"] }));
   assert.throws(() => SourceConfigurationSchema.parse({ urlHosts: ["https://mangadex.org/title"] }));
 });
+
+test("title actions are sections of buttons", () => {
+  const { DelegateResultSchemaMap } = require("../dist/validate");
+  const { UIButton } = require("../dist");
+  const sections = [{ header: "Site", views: [UIButton({ id: "follow", title: "Follow on Site", state: "on" })] }];
+  assert.doesNotThrow(() => DelegateResultSchemaMap.getContentActions.parse(sections));
+  assert.doesNotThrow(() => DelegateResultSchemaMap.onContentAction.parse({ reload: true }));
+  assert.throws(() => DelegateResultSchemaMap.getContentActions.parse([{ views: [] }]));
+});

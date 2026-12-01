@@ -17,7 +17,7 @@ import { HomePage, ItemPageResponse, SourceFeed } from "./page";
 import { SourceConfiguration } from "./configuration";
 import { SearchFilter } from "./filter";
 import { SearchOptions, SearchScopes } from "./search";
-import { PopulatedForm, UIForm as UIForm, UIFormActionResult } from "./form";
+import { PopulatedForm, UIForm as UIForm, UIFormActionResult, UISection } from "./form";
 import { Redraw, RedrawImageRequest } from "./image";
 import { Destination } from "./destination";
 import { NetworkRequest } from "../networking";
@@ -152,6 +152,19 @@ export interface Delegate {
    * can't open another web page.
    */
   handleURL?(url: string): Promise<Destination | null>;
+  /**
+   * The source's own actions for a title, such as "Follow on Site" or "Rate",
+   * shown in the title's Actions menu. Return sections of `UIButton`s; a
+   * section's header names its group, and other views are left out. It's
+   * called each time the menu opens, so keep it quick and local, and use a
+   * button's `state` for a checkmark.
+   */
+  getContentActions?(contentId: string): Promise<UISection[] | null>;
+  /**
+   * A title action was chosen. `reload` reloads the title page, and `form`
+   * opens a form whose submits reach `onFormSubmitted` under its id.
+   */
+  onContentAction?(contentId: string, actionId: string): Promise<UIFormActionResult | void>;
   /**
    * Called before the app browses or searches the source. While it returns
    * `{ ready: false }`, the source's home shows "Finish Setup" (with a link to
