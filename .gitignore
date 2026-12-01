@@ -7,3 +7,6 @@ dist/
 .env
 .env.*
 !.env.example
+.suwatte/device.json
+.suwatte/device-session.json
+.suwatte/device.lock
