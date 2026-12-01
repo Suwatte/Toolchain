@@ -105,6 +105,16 @@ export type AppFeature =
   | "appInfo"
   | "preferredLanguages"
   | "networkState"
+  /** `SourceError` kinds get their own screens, such as Log In. */
+  | "sourceErrors"
+  /** `refreshSession` runs before an `authRequired` error is shown. */
+  | "sessionRefresh"
+  /** `handleURL` opens links to the hosts in `urlHosts`. */
+  | "urlHandling"
+  /** `getContentActions` adds buttons to a title's menu. */
+  | "contentActions"
+  /** A form action's `form` result opens that form. */
+  | "formPresentation"
   | (string & {});
 
 export type AppInfo = {

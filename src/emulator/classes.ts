@@ -258,6 +258,11 @@ export const EMULATOR_APP_FEATURES: AppFeature[] = [
   "appInfo",
   "preferredLanguages",
   "networkState",
+  "sourceErrors",
+  "sessionRefresh",
+  "urlHandling",
+  "contentActions",
+  "formPresentation",
 ];
 
 export type EmulatorGlobalOverrides = Partial<{
