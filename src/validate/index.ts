@@ -530,12 +530,20 @@ export const UISelectPropsSchema = valueProviding(IncludeExcludeSchema).extend({
   exclude: z.boolean(),
 });
 
-export const UIStepperPropsSchema = valueProviding(z.number()).extend({
-  upperBound: z.number().optional(),
-  lowerBound: z.number().optional(),
-  allowDecimal: z.boolean().optional(),
-  step: z.number().optional(),
-});
+export const UIStepperPropsSchema = valueProviding(z.number())
+  .extend({
+    upperBound: z.number().optional(),
+    lowerBound: z.number().optional(),
+    allowDecimal: z.boolean().optional(),
+    step: z.number().optional(),
+    style: z.enum(["stepper", "slider"]).optional(),
+  })
+  .refine(
+    (props) =>
+      props.style !== "slider" ||
+      (props.lowerBound !== undefined && props.upperBound !== undefined && props.lowerBound < props.upperBound),
+    { message: "A slider needs a lowerBound below its upperBound.", path: ["upperBound"] },
+  );
 
 export const UITextFieldPropsSchema = valueProviding(z.string()).extend({
   placeholder: z.string().optional(),

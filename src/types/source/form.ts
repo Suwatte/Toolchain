@@ -53,6 +53,21 @@ export type UIStepperProps = ValueProviding<number> & {
   lowerBound?: number;
   allowDecimal?: boolean;
   step?: number;
+  /**
+   * "slider" draws a slider between `lowerBound` and `upperBound`, which it
+   * needs. Apps without sliders show a stepper. Use `UISlider` to build one.
+   */
+  style?: UIStepperStyle;
+};
+
+export type UIStepperStyle = "stepper" | "slider";
+
+/** A slider needs both bounds; the value is a number, as with a stepper. */
+export type UISliderProps = ValueProviding<number> & {
+  lowerBound: number;
+  upperBound: number;
+  allowDecimal?: boolean;
+  step?: number;
 };
 
 export type UITextFieldProps = ValueProviding<string> & {
@@ -124,6 +139,16 @@ export function UISelect(props: UISelectProps): UISelect {
 export function UIStepper(props: UIStepperProps): UIStepper {
   return {
     stepper: { props },
+  };
+}
+
+/**
+ * A slider between two bounds. It is a stepper with the "slider" style, so
+ * apps without sliders still show the setting, as a stepper.
+ */
+export function UISlider(props: UISliderProps): UIStepper {
+  return {
+    stepper: { props: { ...props, style: "slider" } },
   };
 }
 

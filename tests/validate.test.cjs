@@ -379,3 +379,17 @@ test("library sync entries may carry reading progress, never a negative one", ()
   assert.doesNotThrow(check({ entries: [entry(12), entry(0), entry(undefined)], tracksProgress: true }));
   assert.throws(check({ entries: [entry(-1)], tracksProgress: true }));
 });
+
+test("a slider is a stepper styled as one, and needs a range to slide across", () => {
+  const { UIFormSchema } = require("../dist/validate");
+  const { UISlider, UIStepper } = require("../dist");
+  const form = (view) => ({ sections: [{ views: [view] }] });
+
+  const slider = UISlider({ id: "speed", title: "Speed", lowerBound: 0, upperBound: 10, step: 1 });
+  assert.equal(slider.stepper.props.style, "slider");
+  assert.doesNotThrow(() => UIFormSchema.parse(form(slider)));
+  assert.doesNotThrow(() => UIFormSchema.parse(form(UIStepper({ id: "count", title: "Count" }))));
+
+  assert.throws(() => UIFormSchema.parse(form(UISlider({ id: "s", title: "S", lowerBound: 5, upperBound: 5 }))));
+  assert.throws(() => UIFormSchema.parse(form(UIStepper({ id: "s", title: "S", lowerBound: 0, style: "slider" }))));
+});
