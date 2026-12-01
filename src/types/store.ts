@@ -68,4 +68,74 @@ export declare class STTApplication {
    * for example when a Safe Mode schedule starts, so ask per request.
    */
   getContentIntent(): Promise<ContentIntent>;
+
+  /**
+   * The app's version, platform and the source API features it supports.
+   * Added after `getContentIntent`, so prefer `appSupports(feature)`, which
+   * answers false on apps without it.
+   */
+  getAppInfo?(): Promise<AppInfo>;
+
+  /** Whether this app supports a feature. Prefer `appSupports(feature)`. */
+  supports?(feature: AppFeature): Promise<boolean>;
+
+  /** The reader's languages, most preferred first, such as ["en-CA", "fr-CA"]. */
+  getPreferredLanguages?(): Promise<string[]>;
+
+  /** Whether the reader is on Low Data Mode or a cellular connection. */
+  getNetworkState?(): Promise<NetworkState>;
+}
+
+/**
+ * Source API features an app can report. A source checks one with
+ * `appSupports` before using a view or method older apps don't have.
+ */
+export type AppFeature =
+  | "contentIntent"
+  | "setupState"
+  | "searchScopes"
+  | "librarySync"
+  | "librarySyncProgress"
+  | "formSlider"
+  | "formButton"
+  | "formText"
+  | "formSubtitle"
+  | "formSegmentedPicker"
+  | "formSkipsUnknownViews"
+  | "appInfo"
+  | "preferredLanguages"
+  | "networkState"
+  | (string & {});
+
+export type AppInfo = {
+  version: string;
+  build: number;
+  platform: "iOS" | "iPadOS" | "macOS";
+  deviceClass: "phone" | "tablet" | "desktop";
+  features: AppFeature[];
+};
+
+export type NetworkState = {
+  /** Low Data Mode is on: skip prefetching and large images where you can. */
+  isConstrained: boolean;
+  /** Cellular or a personal hotspot. */
+  isExpensive: boolean;
+};
+
+/**
+ * Whether the app running the source supports `feature`. It's false on apps
+ * that predate `Application` or `getAppInfo`, and never throws.
+ *
+ * ```ts
+ * if (await appSupports("formButton")) views.push(UIButton({ id: "logout", title: "Log Out" }));
+ * ```
+ */
+export async function appSupports(feature: AppFeature): Promise<boolean> {
+  try {
+    if (typeof Application === "undefined" || typeof Application.getAppInfo !== "function") return false;
+    const info = await Application.getAppInfo();
+    return Array.isArray(info?.features) && info.features.includes(feature);
+  } catch {
+    return false;
+  }
 }

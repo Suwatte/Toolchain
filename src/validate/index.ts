@@ -513,6 +513,7 @@ const valueProviding = (valueSchema: ZodTypeAny) =>
     title: TitleSchema,
     currentValue: valueSchema.nullable().optional(),
     defaultValue: valueSchema.nullable().optional(),
+    subtitle: z.string().optional(),
   });
 
 export const UITogglePropsSchema = valueProviding(z.boolean());
@@ -523,6 +524,7 @@ export const UIDatePickerPropsSchema = valueProviding(z.date()).extend({
 
 export const UIPickerPropsSchema = valueProviding(NonEmptyStringSchema).extend({
   options: NonEmptyArray(LabeledOptionSchema),
+  style: z.enum(["menu", "segmented"]).optional(),
 });
 
 export const UISelectPropsSchema = valueProviding(IncludeExcludeSchema).extend({
@@ -562,6 +564,21 @@ export const UIOAuthButtonPropsSchema = z.object({
   title: TitleSchema,
 });
 
+export const UIButtonPropsSchema = z.object({
+  id: NonEmptyStringSchema,
+  title: TitleSchema,
+  subtitle: z.string().optional(),
+  systemImage: z.string().optional(),
+  role: z.literal("destructive").optional(),
+  confirmation: z.string().optional(),
+});
+
+export const UITextPropsSchema = z.object({
+  id: z.string().optional(),
+  title: z.string().optional(),
+  text: z.string(),
+});
+
 export const UIToggleSchema = propWrapper("toggle", UITogglePropsSchema);
 export const UIDatePickerSchema = propWrapper("datepicker", UIDatePickerPropsSchema);
 export const UIPickerSchema = propWrapper("picker", UIPickerPropsSchema);
@@ -570,6 +587,8 @@ export const UIStepperSchema = propWrapper("stepper", UIStepperPropsSchema);
 export const UITextFieldSchema = propWrapper("textfield", UITextFieldPropsSchema);
 export const UIWebViewButtonSchema = propWrapper("webview", UIWebViewButtonPropsSchema);
 export const UIOAuthButtonSchema = propWrapper("oauth", UIOAuthButtonPropsSchema);
+export const UIButtonSchema = propWrapper("button", UIButtonPropsSchema);
+export const UITextSchema = propWrapper("text", UITextPropsSchema);
 
 export const UIViewSchema = z.union([
   UIToggleSchema,
@@ -580,6 +599,8 @@ export const UIViewSchema = z.union([
   UITextFieldSchema,
   UIWebViewButtonSchema,
   UIOAuthButtonSchema,
+  UIButtonSchema,
+  UITextSchema,
 ]);
 
 export const UISectionSchema = z.object({
@@ -593,6 +614,16 @@ export const UIFormSchema = z.object({
 });
 
 export const PopulatedFormSchema = z.record(z.unknown());
+
+export const UIFormActionResultSchema = z.object({
+  message: z.string().optional(),
+  openURL: z
+    .string()
+    .url()
+    .refine((value) => /^https?:\/\//i.test(value), "openURL must be an http or https link.")
+    .optional(),
+  reload: z.boolean().optional(),
+});
 
 // Content + item/page
 export const ProgressUpdateSchema = z.object({
@@ -855,6 +886,7 @@ export const DelegateSchema = z.object({
   getSettingsPage: FunctionSchema.optional(),
   getSetupState: FunctionSchema.optional(),
   onFormSubmitted: FunctionSchema.optional(),
+  onFormAction: FunctionSchema.optional(),
   handleOAuthCallback: FunctionSchema.optional(),
   clearAuthentication: FunctionSchema.optional(),
   getItemList: FunctionSchema,
@@ -1044,6 +1076,7 @@ export const DelegateResultSchemaMap = {
   getCustomFeeds: SourceFeedArraySchema,
   getSettingsPage: z.union([UIFormSchema, z.null()]),
   getSetupState: SetupStateSchema,
+  onFormAction: z.union([UIFormActionResultSchema, z.null(), z.undefined()]),
   getItemList: PagedItemListSchema,
   getItemPage: ItemPageResponseSchema,
   getPageSectionItems: NonEmptyArray(ItemSchema),

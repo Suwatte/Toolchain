@@ -14,6 +14,7 @@ import {
   Primitive,
   RequestConfig,
 } from "../types";
+import type { AppFeature, AppInfo, NetworkState } from "../types";
 import axios from "axios";
 import http from "http";
 import https from "https";
@@ -186,16 +187,78 @@ export class CloudflareError extends Error {
  */
 export class EmulatorApplication {
   #isSafeModeEnabled: boolean;
+  #appInfo: AppInfo;
+  #preferredLanguages: string[];
+  #networkState: NetworkState;
 
-  constructor(contentIntent: { isSafeModeEnabled?: boolean } = {}) {
-    this.#isSafeModeEnabled = contentIntent.isSafeModeEnabled !== false;
+  /**
+   * `features` defaults to every feature the toolchain knows, as on a current
+   * app; pass a shorter list to test an older one.
+   */
+  constructor(options: EmulatorApplicationOptions = {}) {
+    this.#isSafeModeEnabled = options.isSafeModeEnabled !== false;
+    this.#appInfo = {
+      version: "7.2.1",
+      build: 13,
+      platform: options.platform ?? "iOS",
+      deviceClass: options.deviceClass ?? "phone",
+      features: [...(options.features ?? EMULATOR_APP_FEATURES)],
+    };
+    this.#preferredLanguages = [...(options.preferredLanguages ?? ["en-US"])];
+    this.#networkState = {
+      isConstrained: options.networkState?.isConstrained === true,
+      isExpensive: options.networkState?.isExpensive === true,
+    };
   }
 
   // Only the one field the app sends, whatever the test passed in.
   async getContentIntent() {
     return { isSafeModeEnabled: this.#isSafeModeEnabled };
   }
+
+  async getAppInfo(): Promise<AppInfo> {
+    return { ...this.#appInfo, features: [...this.#appInfo.features] };
+  }
+
+  async supports(feature: AppFeature) {
+    return this.#appInfo.features.includes(feature);
+  }
+
+  async getPreferredLanguages() {
+    return [...this.#preferredLanguages];
+  }
+
+  async getNetworkState(): Promise<NetworkState> {
+    return { ...this.#networkState };
+  }
 }
+
+export type EmulatorApplicationOptions = {
+  isSafeModeEnabled?: boolean;
+  features?: AppFeature[];
+  platform?: AppInfo["platform"];
+  deviceClass?: AppInfo["deviceClass"];
+  preferredLanguages?: string[];
+  networkState?: Partial<NetworkState>;
+};
+
+/** The features a current app reports. */
+export const EMULATOR_APP_FEATURES: AppFeature[] = [
+  "contentIntent",
+  "setupState",
+  "searchScopes",
+  "librarySync",
+  "librarySyncProgress",
+  "formSlider",
+  "formButton",
+  "formText",
+  "formSubtitle",
+  "formSegmentedPicker",
+  "formSkipsUnknownViews",
+  "appInfo",
+  "preferredLanguages",
+  "networkState",
+];
 
 export type EmulatorGlobalOverrides = Partial<{
   Application: EmulatorApplication;

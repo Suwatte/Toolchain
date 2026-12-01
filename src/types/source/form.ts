@@ -17,6 +17,8 @@ export type ValueProviding<T> = {
   title: string;
   currentValue?: T | null;
   defaultValue?: T | null;
+  /** A short line under the title. Apps without subtitles leave it out. */
+  subtitle?: string;
 };
 
 // -- Enums
@@ -39,7 +41,14 @@ export type UIDatePickerProps = ValueProviding<Date> & {
 
 export type UIPickerProps = ValueProviding<string> & {
   options: LabeledOption[];
+  /**
+   * "segmented" draws a few short options side by side. Apps without it
+   * show a menu.
+   */
+  style?: UIPickerStyle;
 };
+
+export type UIPickerStyle = "menu" | "segmented";
 
 export type UISelectProps = ValueProviding<IncludeExclude> & {
   options: LabeledOption[];
@@ -87,6 +96,37 @@ export type UIOAuthButtonProps = {
   title: string;
 };
 
+/**
+ * A button that calls the source's `onFormAction` with the form's id, this
+ * button's id and the values on screen.
+ *
+ * Apps older than the "formButton" feature can't show a form holding it, so
+ * add it only when `await appSupports("formButton")`.
+ */
+export type UIButtonProps = {
+  id: string;
+  title: string;
+  subtitle?: string;
+  /** An SF Symbol name, such as "arrow.clockwise". */
+  systemImage?: string;
+  /** "destructive" draws the button in red. */
+  role?: "destructive";
+  /** Asked before the action runs, such as "Log out of this account?". */
+  confirmation?: string;
+};
+
+/**
+ * A read-only row: `title` and `text` side by side, or `text` on its own.
+ *
+ * Apps older than the "formText" feature can't show a form holding it, so
+ * add it only when `await appSupports("formText")`.
+ */
+export type UITextProps = {
+  id?: string;
+  title?: string;
+  text: string;
+};
+
 // -- View Types
 
 export type UIToggle = PropWrapper<"toggle", UIToggleProps>;
@@ -97,6 +137,8 @@ export type UIStepper = PropWrapper<"stepper", UIStepperProps>;
 export type UITextField = PropWrapper<"textfield", UITextFieldProps>;
 export type UIWebViewButton = PropWrapper<"webview", UIWebViewButtonProps>;
 export type UIOAuthButton = PropWrapper<"oauth", UIOAuthButtonProps>;
+export type UIButton = PropWrapper<"button", UIButtonProps>;
+export type UIText = PropWrapper<"text", UITextProps>;
 
 export type UIView =
   | UIToggle
@@ -106,7 +148,9 @@ export type UIView =
   | UIStepper
   | UITextField
   | UIWebViewButton
-  | UIOAuthButton;
+  | UIOAuthButton
+  | UIButton
+  | UIText;
 
 // -- View Constructor Functions
 
@@ -174,6 +218,30 @@ export function UIOAuthButton(props: UIOAuthButtonProps): UIOAuthButton {
   };
 }
 
+export function UIButton(props: UIButtonProps): UIButton {
+  return {
+    button: { props },
+  };
+}
+
+export function UIText(props: UITextProps): UIText {
+  return {
+    text: { props },
+  };
+}
+
+// -- Form Actions
+
+/** What the app does after `onFormAction`. Every field is optional. */
+export type UIFormActionResult = {
+  /** Shown in an alert titled with the button's title. */
+  message?: string;
+  /** An http or https link to open. Other schemes are ignored. */
+  openURL?: string;
+  /** Fetch the form again, such as after logging out. */
+  reload?: boolean;
+};
+
 // -- Populated Form
 
 export type FormSchema = Record<string, UIView>;
@@ -194,7 +262,11 @@ type ResolveViewKind<T extends UIView> = T extends UIToggle
               ? never
               : T extends UIOAuthButton
                 ? never
-                : never;
+                : T extends UIButton
+                  ? never
+                  : T extends UIText
+                    ? never
+                    : never;
 
 export type PopulatedForm<T extends FormSchema = FormSchema> = {
   [K in keyof T]: ResolveViewKind<T[K]>;

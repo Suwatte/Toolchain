@@ -17,7 +17,7 @@ import { HomePage, ItemPageResponse, SourceFeed } from "./page";
 import { SourceConfiguration } from "./configuration";
 import { SearchFilter } from "./filter";
 import { SearchOptions, SearchScopes } from "./search";
-import { PopulatedForm, UIForm as UIForm } from "./form";
+import { PopulatedForm, UIForm as UIForm, UIFormActionResult } from "./form";
 import { Redraw, RedrawImageRequest } from "./image";
 import { NetworkRequest } from "../networking";
 
@@ -126,6 +126,12 @@ export interface Delegate {
   getCustomFeeds?(): Promise<SourceFeed[]>;
   getSettingsPage?(): Promise<UIForm | null>;
   onFormSubmitted?(id: string, data: PopulatedForm): Promise<void>;
+  /**
+   * A `UIButton` was pressed. `formId` is the id the form is submitted under
+   * ("settings", or a track entry's id) and `data` holds the values on screen,
+   * saved or not. Return what the app should do next, if anything.
+   */
+  onFormAction?(formId: string, actionId: string, data: PopulatedForm): Promise<UIFormActionResult | void>;
   handleOAuthCallback?(response: string): Promise<void>;
   clearAuthentication?(): Promise<void>;
   /**

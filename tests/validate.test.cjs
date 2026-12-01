@@ -393,3 +393,28 @@ test("a slider is a stepper styled as one, and needs a range to slide across", (
   assert.throws(() => UIFormSchema.parse(form(UISlider({ id: "s", title: "S", lowerBound: 5, upperBound: 5 }))));
   assert.throws(() => UIFormSchema.parse(form(UIStepper({ id: "s", title: "S", lowerBound: 0, style: "slider" }))));
 });
+
+test("forms take buttons, text rows, subtitles and segmented pickers", () => {
+  const { UIFormSchema, DelegateResultSchemaMap } = require("../dist/validate");
+  const { UIButton, UIText, UIPicker, UIToggle } = require("../dist");
+  const form = (...views) => ({ sections: [{ views }] });
+
+  const options = [{ id: "en", title: "English" }];
+  assert.doesNotThrow(() =>
+    UIFormSchema.parse(
+      form(
+        UIButton({ id: "logout", title: "Log Out", role: "destructive", confirmation: "Log out?" }),
+        UIText({ title: "Signed In As", text: "reader" }),
+        UIToggle({ id: "nsfw", title: "Show Mature", subtitle: "Only on this device" }),
+        UIPicker({ id: "lang", title: "Language", style: "segmented", options }),
+      ),
+    ),
+  );
+  assert.throws(() => UIFormSchema.parse(form(UIButton({ id: "", title: "Log Out" }))));
+  assert.throws(() => UIFormSchema.parse(form(UIButton({ id: "x", title: "X", role: "danger" }))));
+
+  const result = DelegateResultSchemaMap.onFormAction;
+  assert.doesNotThrow(() => result.parse(undefined));
+  assert.doesNotThrow(() => result.parse({ message: "Connected", reload: true, openURL: "https://example.com" }));
+  assert.throws(() => result.parse({ openURL: "tel:5551234" }));
+});
