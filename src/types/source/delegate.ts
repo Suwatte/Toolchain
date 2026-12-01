@@ -19,6 +19,7 @@ import { SearchFilter } from "./filter";
 import { SearchOptions, SearchScopes } from "./search";
 import { PopulatedForm, UIForm as UIForm, UIFormActionResult } from "./form";
 import { Redraw, RedrawImageRequest } from "./image";
+import { Destination } from "./destination";
 import { NetworkRequest } from "../networking";
 
 /**
@@ -143,6 +144,14 @@ export interface Delegate {
    * `getSetupState`.
    */
   refreshSession?(): Promise<boolean>;
+  /**
+   * Where a link to the source's website leads, such as a title or chapter,
+   * or null when it doesn't know. The app asks only for links to the hosts in
+   * `getConfiguration().urlHosts`: from a link pasted into search, and from
+   * `suwatte://open?url=<link>`. A `url` destination is ignored, so a link
+   * can't open another web page.
+   */
+  handleURL?(url: string): Promise<Destination | null>;
   /**
    * Called before the app browses or searches the source. While it returns
    * `{ ready: false }`, the source's home shows "Finish Setup" (with a link to

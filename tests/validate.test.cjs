@@ -432,3 +432,11 @@ test("sources throw typed errors the app reads by name and kind", () => {
   assert.doesNotThrow(() => DelegateResultSchemaMap.onFormAction.parse({ form: { id: "rate", title: "Rate", form } }));
   assert.throws(() => DelegateResultSchemaMap.onFormAction.parse({ form: { id: "", title: "Rate", form } }));
 });
+
+test("handleURL turns a link into a destination, for hosts the configuration lists", () => {
+  const { DelegateResultSchemaMap, SourceConfigurationSchema } = require("../dist/validate");
+  assert.doesNotThrow(() => DelegateResultSchemaMap.handleURL.parse({ content: { props: "abc" } }));
+  assert.doesNotThrow(() => DelegateResultSchemaMap.handleURL.parse(null));
+  assert.doesNotThrow(() => SourceConfigurationSchema.parse({ urlHosts: ["mangadex.org"] }));
+  assert.throws(() => SourceConfigurationSchema.parse({ urlHosts: ["https://mangadex.org/title"] }));
+});

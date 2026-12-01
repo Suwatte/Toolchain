@@ -116,6 +116,14 @@ export const SourceConfigurationSchema = z.object({
   imageReferer: NonEmptyStringSchema.optional(),
   endpoint: NonEmptyArray(NonEmptyStringSchema).optional(),
   useClientForImageRequests: z.boolean().optional(),
+  urlHosts: z
+    .array(
+      NonEmptyStringSchema.refine(
+        (host) => /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(host),
+        "A URL host is a bare domain such as mangadex.org, without a scheme or path.",
+      ),
+    )
+    .optional(),
 });
 
 export const StatisticsSchema = z.object({
@@ -892,6 +900,7 @@ export const DelegateSchema = z.object({
   handleOAuthCallback: FunctionSchema.optional(),
   clearAuthentication: FunctionSchema.optional(),
   refreshSession: FunctionSchema.optional(),
+  handleURL: FunctionSchema.optional(),
   getItemList: FunctionSchema,
   getItemPage: FunctionSchema.optional(),
   getPageSectionItems: FunctionSchema.optional(),
@@ -1081,6 +1090,7 @@ export const DelegateResultSchemaMap = {
   getSetupState: SetupStateSchema,
   onFormAction: z.union([UIFormActionResultSchema, z.null(), z.undefined()]),
   refreshSession: z.boolean(),
+  handleURL: z.union([DestinationSchema, z.null()]),
   getItemList: PagedItemListSchema,
   getItemPage: ItemPageResponseSchema,
   getPageSectionItems: NonEmptyArray(ItemSchema),
