@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { selectSources, FilterError } = require("../dist/device/filter");
-const { testSource, classifyFailure, rerunIds, toJUnit } = require("../dist/device/runner");
+const { testSource, classifyFailure, rerunIds, summarize, toJUnit } = require("../dist/device/runner");
 const { DeviceTestError } = require("../dist/device/protocol");
 
 const catalog = [
@@ -34,27 +34,24 @@ test("filters: names are alternatives, fields narrow, ! excludes", () => {
     assert.throws(() => ids(bad), FilterError, bad.join(" "));
 });
 
-/** A device session whose source answers from a table of methods. */
-function fakeSession(methods, options = {}) {
+/** A device session whose source answers setup and the app's check. */
+function fakeSession({ report, checkError, setup } = {}) {
   const calls = [];
   return {
     calls,
     async loadSource(id) {
-      if (options.loadError) throw options.loadError;
-      const call = async (method, args = []) => {
-        calls.push(method);
-        const answer = methods[method];
-        if (typeof answer === "function") return { value: await answer(...args), durationMs: 1, logs: [] };
-        return { value: answer, durationMs: 1, logs: [] };
-      };
+      calls.push("load");
       return {
-        source: { sourceId: id, hash: "h", methods: Object.keys(methods) },
-        call,
+        source: { sourceId: id, hash: "h", methods: setup ? ["getSetupState"] : [] },
+        call: async (method) => {
+          calls.push(method);
+          return { value: setup, durationMs: 1, logs: [] };
+        },
         delegate: {},
-        probePage: async (page) => {
-          calls.push("probePage");
-          if (options.probeError) throw options.probeError;
-          return { width: 800, height: 1200, route: page.url ? "request" : "inline", redrawn: false };
+        check: async (hints) => {
+          calls.push({ check: hints });
+          if (checkError) throw checkError;
+          return report;
         },
       };
     },
@@ -65,95 +62,114 @@ function fakeSession(methods, options = {}) {
 }
 
 const entry = { id: "en.fixture", name: "Fixture", path: "fixture", hash: "h" };
-const item = (id) => ({ id, title: id, rating: 0, coverImage: "https://example.com/cover.jpg" });
-const content = (extra = {}) => ({ title: "Title", rating: 0, coverImage: "https://example.com/cover.jpg", ...extra });
-const chapter = (id, extra = {}) => ({ id, number: 1, index: 0, date: new Date(), language: "en", ...extra });
-
-test("the runner reads each kind of title the way the reader does", async () => {
-  // An image title: search, details, chapters, pages, then one real image.
-  const images = fakeSession({
-    getSearchResults: { items: [item("a")], isLastPage: true },
-    getContent: content(),
-    getChapters: [chapter("c1")],
-    getChapterPages: [{ url: "https://example.com/1.jpg" }],
-  });
-  images.calls.length = 0;
-  const imageResult = await testSource(images, entry);
-  assert.equal(imageResult.status, "passed", JSON.stringify(imageResult));
-  assert.ok(images.calls.includes("probePage"));
-  assert.equal(images.calls.at(-1), "unload");
-
-  // A novel must have chapter text; pages alone don't count.
-  const novelWithPages = fakeSession({
-    getSearchResults: { items: [item("a")], isLastPage: true },
-    getContent: content({ contentType: 4 }),
-    getChapters: [chapter("c1")],
-    getChapterPages: [{ url: "https://example.com/1.jpg" }],
-  });
-  const novelResult = await testSource(novelWithPages, entry);
-  assert.equal(novelResult.status, "failed");
-  assert.equal(novelResult.category, "contract");
-
-  const novel = fakeSession({
-    getSearchResults: { items: [item("a")], isLastPage: true },
-    getContent: content({ contentType: 4 }),
-    getChapters: [chapter("c1")],
-    getChapterText: { format: "html", body: "" },
-  });
-  const emptyText = await testSource(novel, entry);
-  assert.equal(emptyText.failedStep, "text");
-
-  // Metadata sources pass at details; locked chapters move on to the next title.
-  const metadata = fakeSession({
-    getSearchResults: { items: [item("a")], isLastPage: true },
-    getContent: content(),
-  });
-  assert.equal((await testSource(metadata, entry)).status, "passed");
-  const locked = fakeSession({
-    getSearchResults: { items: [item("a"), item("b")], isLastPage: true },
-    getContent: content(),
-    getChapters: (id) => [chapter(`${id}-1`, { isLocked: id === "a" })],
-    getChapterPages: [{ b64: "AAAA" }],
-  });
-  const lockedResult = await testSource(locked, entry);
-  assert.equal(lockedResult.status, "passed", JSON.stringify(lockedResult));
-  assert.equal(lockedResult.steps.filter((step) => step.name === "content").length, 2);
-
-  // A download-only chapter is reported as partly checked, not passed.
-  const download = fakeSession({
-    getSearchResults: { items: [item("a")], isLastPage: true },
-    getContent: content(),
-    getChapters: [chapter("c1", { acquisitions: [{ id: "cbz", format: "cbz", request: { url: "https://example.com/c1.cbz" } }] })],
-  });
-  assert.equal((await testSource(download, entry)).status, "partial");
-
-  // A result that breaks the types is a contract failure, named by field.
-  const broken = fakeSession({ getSearchResults: { items: [{ title: "no id" }], isLastPage: true } });
-  const brokenResult = await testSource(broken, entry);
-  assert.equal(brokenResult.category, "contract");
-  assert.match(brokenResult.error, /items\.0\.id/);
-
-  // Declared inputs skip a source or replace the search.
-  assert.equal((await testSource(fakeSession({}), entry, { skip: "needs a link" })).status, "skipped");
-  const declared = fakeSession({ getContent: content(), getChapters: [chapter("c1")], getChapterPages: [{ url: "https://example.com/1.jpg" }] });
-  assert.equal((await testSource(declared, entry, { contentId: "known" })).status, "passed");
-  assert.ok(!declared.calls.includes("getSearchResults"));
+const at = "2026-12-02T12:00:00Z";
+const step = (name, status, extra = {}) => ({
+  category: "Search", name, status, message: `${name} ${status}`, startedAt: at, finishedAt: at, diagnostics: [], ...extra,
 });
+const report = (steps, sampledTitles = []) => ({
+  id: entry.id, name: entry.name, startedAt: at, finishedAt: at,
+  status: steps.some((item) => item.status === "failed") ? "failed" : steps.some((item) => item.status === "warning") ? "warning" : "passed",
+  steps, sampledTitles,
+});
+const title = {
+  id: "t1", title: "Blue Lock", chaptersChecked: 1, chapterContentsChecked: 1,
+  pageSamples: [{ kind: "page", status: "passed", message: "ok", width: 960, height: 1378 }],
+};
 
-test("the home page's first feed is opened, and its titles back up search", async () => {
-  const session = fakeSession({
-    getHomePage: { feeds: [{ id: "popular", title: "Popular", content: { list: { listId: "popular" } } }] },
-    getItemList: { items: [item("from-feed")], isLastPage: true },
-    getSearchResults: { items: [], isLastPage: true },
-    getContent: content(),
-  });
-  const result = await testSource(session, entry);
+test("the app's check decides a source, and its failures are sorted by cause", async () => {
+  const passed = fakeSession({ report: report([step("Query", "passed"), step("Sort", "warning")], [title]) });
+  const result = await testSource(passed, entry, { query: "solo", contentId: "known" });
   assert.equal(result.status, "passed", JSON.stringify(result));
-  assert.ok(session.calls.includes("getItemList"));
-  assert.equal(result.steps.find((step) => step.name === "feed").note, '1 titles in "popular"');
+  assert.equal(result.warnings, 1);
+  assert.equal(summarize(result), "1 pass · 1 warn · Blue Lock · 1 page · 960×1378");
+  assert.deepEqual(passed.calls[1], { check: { searchTerms: ["solo"], contentId: "known" } });
+  assert.equal(passed.calls.at(-1), "unload");
+
+  const failure = (diagnostic, message = "failed") =>
+    report([step("Query", "passed"), step("Home Page", "failed", { message, diagnostics: diagnostic ? [{ phase: "x", operation: "y", message, ...diagnostic }] : [] })]);
+  const cases = [
+    [{ errorKind: "rateLimited" }, "rateLimited"],
+    [{ errorKind: "authRequired" }, "login"],
+    [{ errorKind: "Cloudflare" }, "cloudflare"],
+    [{ errorKind: "Timeout" }, "timeout"],
+    [{ httpStatus: 403 }, "blocked"],
+    [undefined, "siteDown", "[Network Error] HTTP 502 Bad Gateway"],
+    [undefined, "source"],
+  ];
+  for (const [diagnostic, category, message] of cases) {
+    const failed = await testSource(fakeSession({ report: failure(diagnostic, message) }), entry);
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.failedStep, "Search · Home Page");
+    assert.equal(failed.category, category, JSON.stringify(diagnostic));
+  }
+
+  // The sampled-titles check records its causes on what it sampled; only it
+  // borrows them. Here a cover answered 503.
+  const brokenTitle = {
+    ...title,
+    cover: { kind: "cover", status: "failed", message: "HTTP 503", diagnostics: [{ phase: "x", operation: "Cover Image", message: "HTTP 503", httpStatus: 503 }] },
+  };
+  const pipeline = await testSource(
+    fakeSession({ report: report([step("Readable Title Samples", "failed", { category: "Pipeline", code: "pipeline", message: "Samples failed" })], [brokenTitle]) }),
+    entry,
+  );
+  assert.equal(pipeline.category, "siteDown");
+  assert.equal(pipeline.error, "Samples failed (Cover Image: HTTP 503)");
+  const emptyFeed = await testSource(
+    fakeSession({ report: report([step("Popular", "failed", { message: "No titles" })], [brokenTitle]) }),
+    entry,
+  );
+  assert.equal(emptyFeed.category, "source");
+
+  // Only a finished, consistent report on this source can decide it.
+  const { readCheckReport } = require("../dist/device/protocol");
+  const replies = [
+    [report([step("Query", "passed")]), undefined],
+    [report([step("Query", "failed")]), undefined],
+    [{ ...report([]), id: "en.other" }, /not en.fixture/],
+    [{ ...report([]), status: "running" }, /unfinished/],
+    [{ ...report([step("Query", "failed")]), status: "passed" }, /failed step/],
+    [{ ...report([step("Query", "passed")]), status: "failed" }, /no failed step/],
+    [{ ...report([step("Query", "passed")]), status: "cancelled" }, /no cancelled step/],
+    [{ id: entry.id }, /unreadable/],
+  ];
+  for (const [reply, reason] of replies) {
+    const read = readCheckReport(reply, entry.id);
+    if (reason) assert.match(read.invalid ?? "", reason);
+    else assert.equal(read.report?.id, entry.id);
+  }
+
+  // The step that matches the report's status decides it, wherever it is.
+  const mixed = [
+    ["cancelled", [step("Query", "failed"), step("Cancellation", "cancelled", { category: "Run" })], "Run · Cancellation", "infrastructure"],
+    ["failed", [step("Pause", "cancelled"), step("Query", "failed")], "Search · Query", "source"],
+  ];
+  for (const [status, steps, failedStep, category] of mixed) {
+    const result = await testSource(fakeSession({ report: { ...report(steps), status } }), entry);
+    assert.equal(result.failedStep, failedStep);
+    assert.equal(result.category, category);
+  }
+
+  // The device itself failing is the check's failure, not a source's.
+  const timedOut = fakeSession({ checkError: new DeviceTestError("slow", "DeviceTimeout") });
+  const timeoutResult = await testSource(timedOut, entry);
+  assert.equal(timeoutResult.failedStep, "check");
+  assert.equal(timeoutResult.category, "timeout");
+  assert.equal(timedOut.calls.filter((call) => typeof call === "object").length, 1, "a check isn't retried");
+  // A reply the app shouldn't have sent is the connection's fault, not the source's.
+  const garbled = await testSource(fakeSession({ checkError: new DeviceTestError("running", "InvalidReply") }), entry);
+  assert.equal(garbled.category, "infrastructure");
+
+  // Setup that isn't ready, and declared skips, never reach the check.
+  const notReady = fakeSession({ setup: { ready: false, message: "log in first" } });
+  const skipped = await testSource(notReady, entry);
+  assert.equal(skipped.status, "skipped");
+  assert.match(skipped.note, /log in first/);
+  assert.ok(!notReady.calls.some((call) => typeof call === "object"));
+  assert.equal((await testSource(fakeSession(), entry, { skip: "needs a link" })).status, "skipped");
 });
 
-test("failures are sorted by cause, and transient ones get one retry", async () => {
+test("failures are sorted by cause", () => {
   const cases = [
     [new DeviceTestError("x", "SourceError", { kind: "authRequired" }), "login"],
     [new DeviceTestError("x", "SourceError", { kind: "rateLimited" }), "rateLimited"],
@@ -164,32 +180,6 @@ test("failures are sorted by cause, and transient ones get one retry", async () 
     [new Error("boom"), "source"],
   ];
   for (const [error, category] of cases) assert.equal(classifyFailure(error), category, error.message);
-
-  let attempts = 0;
-  const flaky = fakeSession({
-    getSearchResults: () => {
-      attempts += 1;
-      if (attempts === 1) throw new DeviceTestError("slow down", "SourceError", { kind: "rateLimited", retryAfter: 0.01 });
-      return { items: [item("a")], isLastPage: true };
-    },
-    getContent: content(),
-  });
-  const result = await testSource(flaky, entry);
-  assert.equal(result.status, "passed");
-  assert.equal(result.steps.find((step) => step.name === "search").attempts, 2);
-
-  const image = fakeSession(
-    {
-      getSearchResults: { items: [item("a")], isLastPage: true },
-      getContent: content(),
-      getChapters: [chapter("c1")],
-      getChapterPages: [{ url: "https://example.com/1.jpg" }],
-    },
-    { probeError: new DeviceTestError("Forbidden", "NetworkError", { status: 403 }) },
-  );
-  const blocked = await testSource(image, entry);
-  assert.equal(blocked.failedStep, "image");
-  assert.equal(blocked.category, "blocked");
 });
 
 test("reruns pick up failures and unreached sources; JUnit lists every source", () => {

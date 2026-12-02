@@ -94,6 +94,23 @@ async function fakeDevice(f, dispatch) {
   return socket;
 }
 
+test("every new certificate is one TLS accepts, and a broken saved one is replaced", async (t) => {
+  // About 1 in 250 random serials once needed a zero byte trimmed, and
+  // OpenSSL refused the certificate.
+  const { createDeviceIdentity, readDeviceIdentity } = require("../dist/device/certificate");
+  for (let index = 0; index < 2000; index += 1)
+    new X509Certificate(createDeviceIdentity().cert);
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "suwatte-cert-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const first = await readDeviceIdentity(root);
+  const broken = "-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n";
+  await fs.writeFile(path.join(root, ".suwatte", "device-cert.pem"), broken);
+  const replaced = await readDeviceIdentity(root);
+  new X509Certificate(replaced.cert);
+  assert.notEqual(replaced.fingerprint, first.fingerprint);
+});
+
 test("pairing: TLS, a one-use code, tokens after, and wrong guesses retire the code", async (t) => {
   const f = await fixture(t, { code: undefined });
   const code = f.server.code;
@@ -210,6 +227,18 @@ test("device session verifies bundles, serializes calls and preserves failures",
       };
     }
     if (request.operation === "call") {
+      // A log between requests has no request; the connection stays open.
+      for (const requestId of [null, undefined])
+        ws.send(
+          JSON.stringify({
+            type: "log",
+            requestId,
+            sourceId: f.sourceId,
+            level: "DEBUG",
+            message: "between calls",
+            timestamp: new Date().toISOString(),
+          }),
+        );
       ws.send(
         JSON.stringify({
           type: "log",
@@ -328,4 +357,108 @@ test("stopping the server closes the device's connection on purpose", async (t) 
   const [code] = await closed;
   // 1001, not a dropped socket, so the app knows nothing went wrong.
   assert.equal(code, 1001);
+});
+
+test("a run checks up to three sources at once over one connection", async (t) => {
+  const f = await fixture(t);
+  const ids = ["a", "b", "c", "d"].map((letter) => `en.device.${letter}`);
+  await fs.writeFile(
+    path.join(f.output, "sources.json"),
+    JSON.stringify({
+      sources: ids.map((id) => ({ id, name: id, path: "fixture", environment: "jsc" })),
+    }),
+  );
+  let running = 0;
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  const requests = [];
+  const socket = await fakeDevice(f, async (request) => {
+    if (request.type === "cancel") return undefined;
+    requests.push(request);
+    if (request.operation === "load")
+      return { result: { sourceId: request.payload.sourceId, hash: request.payload.hash, methods: [] } };
+    if (request.operation === "check") {
+      running += 1;
+      await gate;
+      running -= 1;
+      const at = new Date().toISOString();
+      // The last source's report never finished, which can't pass it.
+      const status = request.payload.sourceId === ids[3] ? "running" : "passed";
+      return { result: { id: request.payload.sourceId, name: "x", status, startedAt: at, steps: [], sampledTitles: [] } };
+    }
+    return { result: null };
+  });
+  t.after(() => socket.terminate());
+
+  const session = await DeviceTestSession.connect({ root: f.root });
+  // A name clipped mid-emoji would leave half a surrogate pair, which the
+  // app can't decode.
+  const longName = `${"n".repeat(127)}😀`;
+  await session.plan(ids.map((id, index) => ({ id, name: index ? id : longName })));
+  const sources = [];
+  for (const id of ids) sources.push(await session.loadSource(id));
+  const checks = sources.map((source) => source.check({ searchTerms: ["solo"] }));
+  while (running < 3) await new Promise((resolve) => setTimeout(resolve, 5));
+
+  // The server refuses a fourth source and the run's end while three run,
+  // whatever the client does.
+  const { url, token } = JSON.parse(await fs.readFile(path.join(f.root, ".suwatte", "device-session.json"), "utf8"));
+  const command = (body) =>
+    fetch(`${url}/command`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, runId: session.runId }),
+    }).then(async (response) => [response.status, (await response.json()).name]);
+  assert.deepEqual(await command({ operation: "check", sourceId: ids[3], hash: sources[3].source.hash }), [409, "DeviceBusy"]);
+  assert.deepEqual(await command({ operation: "endRun" }), [409, "DeviceBusy"]);
+  // A verdict can't land on a source while it's still being checked.
+  assert.deepEqual(
+    await command({ operation: "sourceResult", sourceId: ids[0], status: "passed", summary: "early" }),
+    [409, "DeviceBusy"],
+  );
+  assert.equal(running, 3);
+  // A verdict that can't be sent in time fails then, and is never sent.
+  await assert.rejects(
+    session.reportResult({ sourceId: ids[0], status: "passed", summary: "late" }, 1000),
+    { name: "DeviceTimeout" },
+  );
+
+  release();
+  const reports = await Promise.all(checks.slice(0, 3));
+  assert.deepEqual(reports.map((report) => report.id), ids.slice(0, 3));
+  await assert.rejects(checks[3], { name: "InvalidReply" });
+  await session.reportResult({ sourceId: ids[0], status: "passed", summary: `${"s".repeat(499)}😀` });
+  // On an idle session a one-second limit is enough.
+  await session.reportResult({ sourceId: ids[2], status: "passed", summary: "quick" }, 1000);
+  // Whatever a runner sends, the device gets well-formed text.
+  assert.equal(
+    (await command({ operation: "sourceResult", sourceId: ids[1], status: "skipped", summary: "half \uD83D" }))[0],
+    200,
+  );
+  await session.close({ savedReport: true });
+  const verdicts = requests.filter((request) => request.operation === "sourceResult");
+  assert.equal(verdicts[0].payload.summary, "s".repeat(499));
+  assert.ok(!verdicts.some((request) => request.payload.summary === "late"));
+  assert.equal(verdicts[2].payload.summary, "half \uFFFD");
+  assert.equal(verdicts[1].payload.summary, "quick");
+  const plannedName = requests.find((request) => request.operation === "plan").payload.sources[0].name;
+  assert.equal(plannedName, "n".repeat(127));
+  const check = requests.find((request) => request.operation === "check");
+  assert.deepEqual(check.payload.hints, { searchTerms: ["solo"] });
+  assert.equal(check.payload.timeoutMs, 330_000);
+  assert.deepEqual(requests.find((request) => request.operation === "plan").payload.sources.map((source) => source.id), ids);
+  assert.equal(requests.at(-1).operation, "endRun");
+  assert.equal(requests.at(-1).payload.savedReport, true);
+});
+
+test("frames to the device are well-formed, and a malformed key fails the request", () => {
+  const { encodeDeviceFrame } = require("../dist/device/protocol");
+  // An object with its own `constructor` field is still cleaned.
+  assert.deepEqual(JSON.parse(encodeDeviceFrame({ form: { constructor: "a\uD800", list: ["\uDC00"] } })), {
+    form: { constructor: "a\uFFFD", list: ["\uFFFD"] },
+  });
+  assert.throws(() => encodeDeviceFrame({ form: { "\uD800": 1, "\uFFFD": 2 } }), /valid text/);
+  // A field named `__proto__`, as JSON can carry, survives.
+  const form = JSON.parse('{"__proto__": "kept", "a": 1}');
+  assert.deepEqual(Object.keys(JSON.parse(encodeDeviceFrame(form))), ["__proto__", "a"]);
 });

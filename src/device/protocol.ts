@@ -9,6 +9,59 @@ import { z } from "zod";
 export const DEVICE_PROTOCOL_VERSION = 3;
 export const DEVICE_SERVICE_TYPE = "suwatte-dev";
 export const MAX_DEVICE_MESSAGE_BYTES = 16 * 1024 * 1024;
+/** Sources the device works on at once; it refuses more. */
+export const DEVICE_PARALLEL_SOURCES = 3;
+/** The app's availability check stops a source at 300 s. */
+export const CHECK_TIMEOUT_MS = 330_000;
+/**
+ * The most sources one run can plan: small enough that the largest plan
+ * (every ID and name at its limit, all escaped characters) fits in one
+ * message.
+ */
+export const MAX_PLANNED_SOURCES = 5_000;
+/** Limits on `device-tests.json` hints, as the device accepts them. */
+export const HINT_QUERY_MAX = 200;
+export const HINT_CONTENT_ID_MAX = 2048;
+
+const loneSurrogate =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/**
+ * Cuts text to `max` UTF-16 units without splitting a character: the app
+ * can't read half of an emoji's surrogate pair.
+ */
+export function clipText(text: string, max: number) {
+  const clipped = text.slice(0, max);
+  return /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
+}
+
+/** Replaces lone surrogates, which the app's JSON decoder rejects. */
+export function wellFormed(text: string) {
+  return text.replace(loneSurrogate, "\uFFFD");
+}
+
+/**
+ * JSON for the app, which can't read malformed text: strings are made
+ * well-formed, and a malformed key, which can't be fixed without changing
+ * what the request means, throws.
+ */
+export function encodeDeviceFrame(frame: unknown) {
+  const clean = (value: unknown): unknown => {
+    if (typeof value === "string") return wellFormed(value);
+    if (Array.isArray(value)) return value.map(clean);
+    if (value && typeof value === "object")
+      // `fromEntries` defines keys, so one named `__proto__` is kept.
+      return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => {
+          if (wellFormed(key) !== key)
+            throw new Error("A key in the request isn't valid text");
+          return [key, clean(item)];
+        }),
+      );
+    return value;
+  };
+  return JSON.stringify(clean(frame));
+}
 
 /** Source methods a test can call on the device, with their argument counts. */
 export const deviceMethodArity = {
@@ -81,7 +134,12 @@ export const controlRequestSchema = z.discriminatedUnion("operation", [
     /** Start only on this simulator (its UDID). */
     simulatorId: z.string().uuid().optional(),
   }),
-  z.object({ operation: z.literal("endRun"), runId }),
+  z.object({
+    operation: z.literal("endRun"),
+    runId,
+    /** The runner saved a report on the computer, so the app can say so. */
+    savedReport: z.boolean().optional(),
+  }),
   z.object({ operation: z.literal("load"), runId, sourceId, timeoutMs }),
   z.object({ operation: z.literal("unload"), runId, sourceId }),
   z.object({
@@ -107,7 +165,159 @@ export const controlRequestSchema = z.discriminatedUnion("operation", [
     page: z.record(z.unknown()),
     timeoutMs,
   }),
+  /** The sources this run will test, in order, for the app's screen. */
+  z.object({
+    operation: z.literal("plan"),
+    runId,
+    sources: z
+      .array(z.object({ id: sourceId, name: z.string().max(128) }))
+      .max(MAX_PLANNED_SOURCES),
+  }),
+  /** Runs the app's availability check on a loaded source. */
+  z.object({
+    operation: z.literal("check"),
+    runId,
+    sourceId,
+    hash: hex64,
+    hints: z
+      .object({
+        searchTerms: z
+          .array(z.string().min(1).max(HINT_QUERY_MAX))
+          .max(8)
+          .optional(),
+        contentId: z.string().min(1).max(HINT_CONTENT_ID_MAX).optional(),
+      })
+      .strict()
+      .optional(),
+    timeoutMs,
+  }),
+  /** The runner's verdict on a source, shown in the app. */
+  z.object({
+    operation: z.literal("sourceResult"),
+    runId,
+    sourceId,
+    name: z.string().max(128).optional(),
+    status: z.enum(["passed", "partial", "failed", "skipped"]),
+    summary: z.string().max(500),
+    timeoutMs,
+  }),
 ]);
+
+const availabilityStatus = z.enum([
+  "pending",
+  "running",
+  "passed",
+  "warning",
+  "failed",
+  "cancelled",
+]);
+const availabilityDiagnostic = z
+  .object({
+    phase: z.string(),
+    operation: z.string(),
+    message: z.string(),
+    detail: z.string().optional(),
+    errorKind: z.string().optional(),
+    contentID: z.string().optional(),
+    chapterID: z.string().optional(),
+    url: z.string().optional(),
+    httpStatus: z.number().int().optional(),
+  })
+  .passthrough();
+const availabilityImage = z
+  .object({
+    kind: z.string(),
+    status: availabilityStatus,
+    message: z.string(),
+    url: z.string().optional(),
+    width: z.number().int().optional(),
+    height: z.number().int().optional(),
+    diagnostics: z.array(availabilityDiagnostic).default([]),
+  })
+  .passthrough();
+
+/**
+ * The app's availability report on one source. Step names are in the
+ * device's language; statuses, counts and diagnostics are not.
+ */
+export const availabilityReportSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    status: availabilityStatus,
+    startedAt: z.string(),
+    finishedAt: z.string().optional(),
+    steps: z.array(
+      z
+        .object({
+          category: z.string(),
+          name: z.string(),
+          status: availabilityStatus,
+          message: z.string(),
+          startedAt: z.string(),
+          finishedAt: z.string(),
+          detail: z.string().optional(),
+          itemCount: z.number().int().optional(),
+          diagnostics: z.array(availabilityDiagnostic).default([]),
+          /** `pipeline` for the sampled-titles check. */
+          code: z.string().optional(),
+        })
+        .passthrough(),
+    ),
+    sampledTitles: z.array(
+      z
+        .object({
+          id: z.string(),
+          title: z.string(),
+          cover: availabilityImage.optional(),
+          chaptersChecked: z.number().int(),
+          chapterContentsChecked: z.number().int(),
+          chapterFilesFound: z.number().int().default(0),
+          pageSamples: z.array(availabilityImage).default([]),
+          diagnostics: z.array(availabilityDiagnostic).default([]),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
+export type DeviceAvailabilityReport = z.infer<typeof availabilityReportSchema>;
+
+/**
+ * Reads a check's reply, or says why it can't decide the source: unreadable,
+ * for another source, unfinished, or a status its own steps contradict. The
+ * app always records the step behind a failure or a cancellation.
+ */
+export function readCheckReport(
+  value: unknown,
+  sourceId: string,
+): { report: DeviceAvailabilityReport } | { invalid: string } {
+  const parsed = availabilityReportSchema.safeParse(value);
+  if (!parsed.success)
+    return {
+      invalid: `unreadable: ${parsed.error.issues[0]?.message ?? "invalid"}`,
+    };
+  const report = parsed.data;
+  if (report.id !== sourceId)
+    return { invalid: `for ${report.id}, not ${sourceId}` };
+  const has = (status: string) =>
+    report.steps.some((step) => step.status === status);
+  switch (report.status) {
+    case "pending":
+    case "running":
+      return { invalid: `unfinished (${report.status})` };
+    case "failed":
+      if (!has("failed")) return { invalid: "failed with no failed step" };
+      break;
+    case "cancelled":
+      if (!has("cancelled"))
+        return { invalid: "cancelled with no cancelled step" };
+      break;
+    default:
+      if (has("failed") || has("cancelled"))
+        return { invalid: `${report.status} with a failed step` };
+  }
+  return { report };
+}
 
 const errorSchema = z.object({
   name: z.string().max(256),
@@ -143,7 +353,8 @@ export const deviceFrameSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("log"),
     sourceId: z.string(),
-    requestId: z.string().uuid().nullable(),
+    // A log between requests belongs to none.
+    requestId: z.string().uuid().nullish(),
     level: z.string(),
     message: z.string().max(65536),
     timestamp: z.string(),

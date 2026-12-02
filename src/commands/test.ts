@@ -2,7 +2,11 @@ import fs from "fs/promises";
 import path from "path";
 import { runBuildPipeline } from "../pipeline/runBuildPipeline";
 import { CatalogManifest } from "../pipeline/types";
-import { DeviceTestSession } from "../device";
+import {
+  DEVICE_PARALLEL_SOURCES,
+  DeviceTestSession,
+  MAX_PLANNED_SOURCES,
+} from "../device";
 import { FilterError, selectSources } from "../device/filter";
 import {
   deviceServerRunning,
@@ -17,6 +21,7 @@ import {
   readTestInputs,
   rerunIds,
   SourceTestResult,
+  summarize,
   testSource,
   toJUnit,
   writeReport,
@@ -119,7 +124,9 @@ async function runTests(filters: string[], options: TestCommandOptions) {
   const interrupt = () => {
     if (stopping) process.exit(EXIT.incomplete);
     stopping = true;
-    console.log("\nStopping after this source (Ctrl+C again to quit now)…");
+    console.log(
+      "\nStopping after the sources running now (Ctrl+C again to quit now)…",
+    );
   };
   process.on("SIGINT", interrupt);
   try {
@@ -198,6 +205,12 @@ async function runTests(filters: string[], options: TestCommandOptions) {
       console.error((error as Error).message);
       return EXIT.usage;
     }
+    if (selection.length > MAX_PLANNED_SOURCES) {
+      console.error(
+        `A run tests at most ${MAX_PLANNED_SOURCES} sources; add filters to pick fewer.`,
+      );
+      return EXIT.usage;
+    }
     if (!selection.length) {
       console.error(
         rerun
@@ -220,26 +233,73 @@ async function runTests(filters: string[], options: TestCommandOptions) {
     }));
     let file = await writeReport(reportDirectory, report);
     let broken = false;
-    for (const [index, entry] of selection.entries()) {
-      if (stopping) break;
-      process.stdout.write(`[${index + 1}/${selection.length}] ${entry.id} … `);
-      const result = await testSource(session, entry, inputs[entry.id]);
-      report.results[index] = result;
-      file = await writeReport(reportDirectory, report);
-      console.log(line(result));
-      if (result.category === "infrastructure") {
-        broken = true;
-        console.error("The device connection broke; stopping the run.");
-        break;
-      }
-    }
+    let lostVerdicts = 0;
+    // The app shows what's coming, and knows a run that stops early.
     try {
-      await session.close();
+      await session.plan(selection);
+    } catch (error) {
+      console.error(
+        `Suwatte didn't accept the run: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return EXIT.incomplete;
+    }
+    console.log(
+      `Testing ${selection.length} source${selection.length === 1 ? "" : "s"}, up to ${DEVICE_PARALLEL_SOURCES} at once…`,
+    );
+    const active = session;
+    let next = 0;
+    let done = 0;
+    // Writes are chained so two finishing at once can't interleave a report.
+    let writing = Promise.resolve();
+    const worker = async () => {
+      while (!stopping && !broken && next < selection.length) {
+        const index = next++;
+        const entry = selection[index];
+        const result = await testSource(active, entry, inputs[entry.id]);
+        report.results[index] = result;
+        done += 1;
+        console.log(
+          `[${done}/${selection.length}] ${entry.id}  ${line(result)}`,
+        );
+        for (const warning of result.steps
+          .filter((step) => step.warning)
+          .slice(0, 5))
+          console.log(`    warn  ${warning.name}: ${warning.note ?? ""}`);
+        writing = writing.then(async () => {
+          file = await writeReport(reportDirectory, report);
+        });
+        await writing;
+        if (result.category === "infrastructure") {
+          if (!broken)
+            console.error("The device connection broke; stopping the run.");
+          broken = true;
+          continue;
+        }
+        const delivered = await deliverVerdict(active, {
+          sourceId: entry.id,
+          name: entry.name,
+          status: result.status === "notRun" ? "skipped" : result.status,
+          summary: summarize(result),
+        });
+        if (!delivered && !lostVerdicts++)
+          console.error(
+            "Suwatte didn't get a source's result, so its screen is incomplete.",
+          );
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(DEVICE_PARALLEL_SOURCES, selection.length) },
+        worker,
+      ),
+    );
+    try {
+      await session.close({ savedReport: true });
     } catch {
       broken = true;
     }
     session = undefined;
-    report.complete = !broken && !stopping;
+    report.complete = !broken && !stopping && !lostVerdicts;
     report.finishedAt = new Date().toISOString();
     file = await writeReport(reportDirectory, report);
     if (options.junit)
@@ -281,18 +341,39 @@ function seconds(value: string | undefined, fallback: number) {
 
 function line(result: SourceTestResult) {
   const time = `${(result.ms / 1000).toFixed(1)}s`;
-  const notes = result.steps
-    .filter((step) => step.ok && step.note)
-    .map((step) => step.note)
-    .join(", ");
   switch (result.status) {
     case "passed":
-      return `ok (${time})${notes ? `  ${notes}` : ""}${result.note ? `  [${result.note}]` : ""}`;
+      return `ok (${time})  ${summarize(result)}`;
     case "partial":
       return `partly checked (${time})  ${result.note ?? ""}`;
     case "skipped":
       return `skipped  ${result.note ?? ""}`;
     default:
       return `FAIL [${result.category}] at ${result.failedStep}: ${result.error ?? ""} (${time})`;
+  }
+}
+
+/**
+ * Shows a source's result in the app. The app turns it away while a settings
+ * sheet is open there, so a busy device gets a while to finish.
+ */
+async function deliverVerdict(
+  session: DeviceTestSession,
+  verdict: Parameters<DeviceTestSession["reportResult"]>[0],
+) {
+  // A steady clock: changing the computer's time doesn't move the minute.
+  const deadline = performance.now() + 60_000;
+  for (;;) {
+    // Each try ends by the deadline, so a quick refusal can be retried all
+    // minute and a slow one can't run past it.
+    const left = deadline - performance.now();
+    if (left < 1000) return false;
+    try {
+      await session.reportResult(verdict, left);
+      return true;
+    } catch (error) {
+      if ((error as Error).name !== "DeviceBusy") return false;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
   }
 }

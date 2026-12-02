@@ -8,12 +8,15 @@ import {
   validateDelegateMethodResult,
 } from "../validate";
 import { DeviceTestSession, DeviceCatalogEntry } from "./index";
-import { DeviceLog, DeviceTestError } from "./protocol";
+import {
+  clipText,
+  DeviceAvailabilityReport,
+  DeviceLog,
+  DeviceTestError,
+  HINT_CONTENT_ID_MAX,
+  HINT_QUERY_MAX,
+} from "./protocol";
 
-/** ContentType.NOVEL: chapters are text from getChapterText. */
-const NOVEL = 4;
-const DEFAULT_QUERIES = ["the", "love", "a"];
-const TITLES_TO_TRY = 3;
 const MAX_RETRY_WAIT_MS = 30_000;
 
 /** Why a step failed, so a dead site isn't mistaken for a broken source. */
@@ -33,6 +36,8 @@ export type FailureCategory =
 export type StepResult = {
   name: string;
   ok: boolean;
+  /** Passed, with something worth a look. */
+  warning?: boolean;
   ms: number;
   note?: string;
   error?: string;
@@ -52,6 +57,10 @@ export type SourceTestResult = {
   note?: string;
   ms: number;
   steps: StepResult[];
+  /** Checks that passed with something worth a look. */
+  warnings?: number;
+  /** The app's full availability report. */
+  availability?: DeviceAvailabilityReport;
   logs?: DeviceLog[];
 };
 
@@ -76,9 +85,9 @@ const inputsSchema = z.object({
           /** Why this source can't be tested unattended; it's skipped. */
           skip: z.string().optional(),
           /** Search words that find titles on this source. */
-          query: z.string().optional(),
-          /** A title to open instead of searching. */
-          contentId: z.string().optional(),
+          query: z.string().min(1).max(HINT_QUERY_MAX).optional(),
+          /** A title to open first. */
+          contentId: z.string().min(1).max(HINT_CONTENT_ID_MAX).optional(),
         })
         .strict(),
     )
@@ -124,6 +133,8 @@ export function classifyFailure(error: unknown): FailureCategory {
       "RunInProgress",
       "DeviceBusy",
       "Cancelled",
+      // The app answered with something it shouldn't have: not the source.
+      "InvalidReply",
     ].includes(name)
   )
     return "infrastructure";
@@ -210,24 +221,20 @@ function describe(error: unknown) {
     return `${error.method} returned an invalid result at ${issue?.path.join(".") || "(root)"}: ${issue?.message}`;
   }
   const text = error instanceof Error ? error.message : String(error);
-  return text.replace(/\s+/g, " ").slice(0, 500);
+  return clipText(text.replace(/\s+/g, " "), 500);
 }
 
-function validate<T>(method: DelegateValidationMethod, value: unknown, id: string) {
+function validate<T>(
+  method: DelegateValidationMethod,
+  value: unknown,
+  id: string,
+) {
   return validateDelegateMethodResult<T>(method, value, id);
 }
 
-type Loaded = Awaited<ReturnType<DeviceTestSession["loadSource"]>>;
-type Item = { id: string; title?: string };
-type Chapter = {
-  id: string;
-  isLocked?: boolean;
-  acquisitions?: unknown[];
-};
-
-/** Tests one source: load, setup, browse, a title, and one readable chapter. */
+/** Tests one source: load, setup, then the app's availability check. */
 export async function testSource(
-  session: DeviceTestSession,
+  session: Pick<DeviceTestSession, "loadSource" | "unloadSource">,
   entry: DeviceCatalogEntry,
   inputs: SourceTestInputs = {},
 ): Promise<SourceTestResult> {
@@ -243,11 +250,45 @@ export async function testSource(
   let loaded = false;
   try {
     if (inputs.skip) throw new Skip(inputs.skip);
-    if (entry.error)
-      throw new StepFailure("build", "build", entry.error);
-    const source = await step(result, "load", () => session.loadSource(entry.id));
+    if (entry.error) throw new StepFailure("build", "build", entry.error);
+    const source = await step(result, "load", () =>
+      session.loadSource(entry.id),
+    );
     loaded = true;
-    await checkSource(source, entry, inputs, result);
+    if (source.source.methods.includes("getSetupState")) {
+      const state = await step(result, "setup", async () =>
+        validate<{ ready: boolean; message?: string }>(
+          "getSetupState",
+          (await source.call("getSetupState")).value,
+          entry.id,
+        ),
+      );
+      if (state.ready === false)
+        throw new Skip(`setup: ${state.message ?? "not ready"}`);
+    }
+    // Minutes long and thorough, so a transient failure isn't retried.
+    const checkStarted = Date.now();
+    let report: DeviceAvailabilityReport;
+    try {
+      report = await source.check(hintsFor(inputs));
+    } catch (error) {
+      const message = describe(error);
+      const category = classifyFailure(error);
+      result.steps.push({
+        name: "check",
+        ok: false,
+        ms: Date.now() - checkStarted,
+        error: message,
+        category,
+      });
+      throw new StepFailure(
+        "check",
+        category,
+        message,
+        (error as DeviceTestError).logs ?? [],
+      );
+    }
+    applyReport(result, report);
   } catch (error) {
     if (error instanceof Skip) {
       result.status = "skipped";
@@ -289,220 +330,151 @@ export async function testSource(
   return result;
 }
 
-async function checkSource(
-  source: Loaded,
-  entry: DeviceCatalogEntry,
-  inputs: SourceTestInputs,
-  result: SourceTestResult,
-) {
-  const has = (method: string) => source.source.methods.includes(method);
-  const call = async <T>(method: string, args: unknown[] = []) =>
-    (await source.call(method, args)).value as T;
-
-  if (has("getSetupState")) {
-    const state = await step(result, "setup", async () =>
-      validate<{ ready: boolean; message?: string }>(
-        "getSetupState",
-        await call("getSetupState"),
-        entry.id,
-      ),
-    );
-    if (state.ready === false)
-      throw new Skip(`setup: ${state.message ?? "not ready"}`);
-  }
-
-  // Titles to open: a declared one, else search or browse results, else the
-  // titles in the first home feed.
-  type Paged = { items?: Item[] };
-  const listed = (method: "getSearchResults" | "getItemList", value: unknown) => {
-    // An empty page is a valid answer; the schema only describes full ones.
-    const items = (value as Paged | null)?.items;
-    return items?.length ? validate<Paged>(method, value, entry.id).items ?? [] : [];
+function hintsFor(inputs: SourceTestInputs) {
+  const hints = {
+    ...(inputs.query ? { searchTerms: [inputs.query] } : {}),
+    ...(inputs.contentId ? { contentId: inputs.contentId } : {}),
   };
-  let candidates: Item[] = [];
-  if (inputs.contentId) {
-    candidates = [{ id: inputs.contentId }];
-  } else {
-    let feedItems: Item[] = [];
-    if (has("getHomePage")) {
-      const home = await step(
-        result,
-        "home",
-        async () =>
-          validate<{ feeds: { id: string; content: { page?: string; list?: unknown } }[] }>(
-            "getHomePage",
-            await call("getHomePage"),
-            entry.id,
-          ),
-        (value) => `${value.feeds.length} feeds`,
-      );
-      // Open the first feed the way the home screen does.
-      const feed = home.feeds.find(
-        (item) =>
-          (item.content.list && has("getItemList")) ||
-          (item.content.page && has("getItemPage")),
-      );
-      if (feed?.content.list) {
-        feedItems = await step(
-          result,
-          "feed",
-          async () => listed("getItemList", await call("getItemList", [feed.content.list, 1])),
-          (items) => `${items.length} titles in "${feed.id}"`,
-        );
-      } else if (feed?.content.page) {
-        await step(
-          result,
-          "feed",
-          async () =>
-            validate("getItemPage", await call("getItemPage", [feed.content.page, 1]), entry.id),
-          () => `page "${feed.id}"`,
-        );
-      }
-    }
-    if (has("getSearchResults")) {
-      // A bare request browses everything; words are the fallback.
-      const requests = inputs.query
-        ? [{ query: inputs.query }]
-        : [{}, ...DEFAULT_QUERIES.map((query) => ({ query }))];
-      candidates = await step(
-        result,
-        "search",
-        async () => {
-          for (const request of requests) {
-            const items = listed("getSearchResults", await call("getSearchResults", [request, 1]));
-            if (items.length) return items;
-          }
-          if (feedItems.length) return feedItems;
-          throw new StepFailure(
-            "search",
-            "source",
-            "browsing and searching returned no titles",
-          );
-        },
-        (items) => `${items.length} results`,
-      );
-    } else if (feedItems.length) {
-      candidates = feedItems;
-    } else {
-      throw new StepFailure(
-        "browse",
-        "source",
-        "neither search nor the home page returned a title",
-      );
-    }
-  }
+  return Object.keys(hints).length ? hints : undefined;
+}
 
-  // The first title with an unlocked chapter.
-  const failures: string[] = [];
-  for (const candidate of candidates.slice(0, TITLES_TO_TRY)) {
-    const content = await step(
-      result,
-      "content",
-      async () =>
-        validate<{
-          title: string;
-          contentType?: number;
-          chapters?: Chapter[];
-        }>("getContent", await call("getContent", [candidate.id]), entry.id),
-      (value) => value.title,
-    );
-    const listsChapters = has("getChapters") || content.chapters !== undefined;
-    if (!listsChapters) {
-      result.note = "metadata only: no chapters to read";
-      return;
-    }
-    const chapters =
-      content.chapters ??
-      (await step(
-        result,
-        "chapters",
-        async () => {
-          const value = await call<Chapter[]>("getChapters", [candidate.id]);
-          return value.length ? validate<Chapter[]>("getChapters", value, entry.id) : [];
-        },
-        (value) => `${value.length} chapters`,
-      ));
-    const chapter = chapters.find((item) => !item.isLocked);
-    if (!chapter) {
-      failures.push(
-        `${candidate.id}: ${chapters.length ? "every chapter is locked" : "no chapters"}`,
-      );
-      continue;
-    }
-    await read(source, entry, candidate.id, chapter, content.contentType, result);
-    return;
+/** Folds the app's report into the result; a failed check fails the source. */
+function applyReport(
+  result: SourceTestResult,
+  report: DeviceAvailabilityReport,
+) {
+  result.availability = report;
+  for (const item of report.steps) {
+    const failed = item.status === "failed" || item.status === "cancelled";
+    result.steps.push({
+      name: `${item.category} · ${item.name}`,
+      ok: !failed,
+      ms:
+        Math.max(Date.parse(item.finishedAt) - Date.parse(item.startedAt), 0) ||
+        0,
+      ...(failed
+        ? {
+            error: describeFailure(item, report),
+            category: categorize(item, report),
+          }
+        : { note: item.message }),
+      ...(item.status === "warning" ? { warning: true } : {}),
+    });
   }
+  const warnings = report.steps.filter((item) => item.status === "warning");
+  if (warnings.length) result.warnings = warnings.length;
+  if (report.status !== "failed" && report.status !== "cancelled") return;
+  // The step behind the report's own status: a check cancelled after a
+  // failed search was cancelled, not failed.
+  const failure = report.steps.find((item) => item.status === report.status);
   throw new StepFailure(
-    "chapters",
-    "source",
-    `no readable chapter in the first ${Math.min(candidates.length, TITLES_TO_TRY)} titles (${failures.join("; ")})`,
+    failure ? `${failure.category} · ${failure.name}` : "check",
+    failure ? categorize(failure, report) : "source",
+    failure
+      ? describeFailure(failure, report)
+      : "The availability check failed",
   );
 }
 
-/** Opens the chapter the way the reader would for this kind of title. */
-async function read(
-  source: Loaded,
-  entry: DeviceCatalogEntry,
-  contentId: string,
-  chapter: Chapter,
-  contentType: number | undefined,
-  result: SourceTestResult,
-) {
-  const has = (method: string) => source.source.methods.includes(method);
-  const novel = contentType === NOVEL;
-  const hook = novel ? "getChapterText" : "getChapterPages";
-  if (!has(hook)) {
-    if (chapter.acquisitions?.length) {
-      result.status = "partial";
-      result.note = "download-only chapter: its file wasn't fetched";
-      result.steps.push({ name: "read", ok: true, ms: 0, note: result.note });
-      return;
-    }
-    throw new StepFailure(
-      "read",
-      "contract",
-      `${novel ? "a novel" : "an image title"} needs ${hook} or chapter acquisitions`,
-    );
+type ReportStep = DeviceAvailabilityReport["steps"][number];
+type ReportDiagnostic = ReportStep["diagnostics"][number];
+
+/**
+ * What went wrong in a failed check. The sampled-titles check records its
+ * causes on the titles, covers and pages it sampled rather than on itself.
+ */
+function causes(
+  item: ReportStep,
+  report: DeviceAvailabilityReport,
+): ReportDiagnostic[] {
+  if (item.diagnostics.length || item.code !== "pipeline")
+    return item.diagnostics;
+  return report.sampledTitles.flatMap((title) => [
+    ...(title.diagnostics ?? []),
+    ...(title.cover?.status === "failed"
+      ? (title.cover.diagnostics ?? [])
+      : []),
+    ...(title.pageSamples ?? [])
+      .filter((page) => page.status === "failed")
+      .flatMap((page) => page.diagnostics ?? []),
+  ]);
+}
+
+function primaryCause(item: ReportStep, report: DeviceAvailabilityReport) {
+  const found = causes(item, report);
+  return found.find((entry) => entry.errorKind || entry.httpStatus) ?? found[0];
+}
+
+/** The check's message, with its first cause when that says more. */
+function describeFailure(item: ReportStep, report: DeviceAvailabilityReport) {
+  const cause = item.diagnostics.length
+    ? undefined
+    : primaryCause(item, report);
+  return cause
+    ? `${item.message} (${cause.operation}: ${cause.message})`
+    : item.message;
+}
+
+/** A failed check's cause, from the error kind and HTTP status it recorded. */
+function categorize(
+  item: ReportStep,
+  report: DeviceAvailabilityReport,
+): FailureCategory {
+  if (item.status === "cancelled") return "infrastructure";
+  const diagnostic = primaryCause(item, report);
+  switch (diagnostic?.errorKind) {
+    case "authRequired":
+      return "login";
+    case "rateLimited":
+      return "rateLimited";
+    case "unavailable":
+      return "siteDown";
+    case "regionBlocked":
+      return "regionBlocked";
+    case "Cloudflare":
+      return "cloudflare";
+    case "Timeout":
+      return "timeout";
   }
-  if (novel) {
-    await step(
-      result,
-      "text",
-      async () => {
-        const text = validate<{ body: string }>(
-          "getChapterText",
-          (await source.call("getChapterText", [contentId, chapter.id])).value,
-          entry.id,
-        );
-        if (!text.body?.trim())
-          throw new StepFailure("text", "source", "chapter text is empty");
-        return text;
-      },
-      (text) => `${text.body.length} characters`,
+  const text = `${item.message} ${diagnostic?.message ?? ""}`;
+  const status =
+    diagnostic?.httpStatus ?? Number(/\bHTTP (\d{3})\b/.exec(text)?.[1]);
+  if (status === 429) return "rateLimited";
+  if (status === 401 || status === 403) return "blocked";
+  if (status >= 500 && status < 600) return "siteDown";
+  if (/cloudflare/i.test(text)) return "cloudflare";
+  return "source";
+}
+
+/** One line about a result, for the terminal and the app. */
+export function summarize(result: SourceTestResult) {
+  if (result.status === "skipped") return result.note ?? "skipped";
+  if (result.status === "notRun") return "not run";
+  if (result.status === "failed")
+    return `${result.failedStep}: ${result.error ?? ""}`;
+  const report = result.availability;
+  if (!report) return result.note ?? "";
+  const passed = report.steps.filter((item) => item.status === "passed").length;
+  const parts = [
+    `${passed} pass${result.warnings ? ` · ${result.warnings} warn` : ""}`,
+  ];
+  const title = report.sampledTitles[0];
+  if (title) parts.push(title.title);
+  const pages = report.sampledTitles.flatMap((sample) =>
+    sample.pageSamples.filter((page) => page.status === "passed"),
+  );
+  if (pages.length) {
+    parts.push(`${pages.length} page${pages.length === 1 ? "" : "s"}`);
+    const first = pages.find((page) => page.width && page.height);
+    if (first) parts.push(`${first.width}×${first.height}`);
+  } else {
+    const read = report.sampledTitles.reduce(
+      (sum, sample) => sum + sample.chapterContentsChecked,
+      0,
     );
-    return;
+    if (read) parts.push(`${read} chapter${read === 1 ? "" : "s"} read`);
   }
-  const pages = await step(
-    result,
-    "pages",
-    async () =>
-      validate<Record<string, unknown>[]>(
-        "getChapterPages",
-        (await source.call("getChapterPages", [contentId, chapter.id])).value,
-        entry.id,
-      ),
-    (value) => `${value.length} pages`,
-  );
-  const first = pages[0];
-  if (!first.url && !first.b64 && !first.raw)
-    throw new StepFailure("pages", "contract", "the first page has no url, b64 or raw bytes");
-  await step(
-    result,
-    "image",
-    () => source.probePage(first),
-    (probe) =>
-      `${probe.width}×${probe.height} via ${probe.route}${probe.redrawn ? ", redrawn" : ""}`,
-  );
+  return parts.join(" · ");
 }
 
 /** Writes the report atomically, so an interrupted run keeps what it learned. */

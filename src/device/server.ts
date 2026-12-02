@@ -16,7 +16,10 @@ import { z } from "zod";
 import { CatalogManifest, CatalogSource } from "../pipeline/types";
 import { readDeviceIdentity } from "./certificate";
 import {
+  CHECK_TIMEOUT_MS,
+  ControlRequest,
   controlRequestSchema,
+  DEVICE_PARALLEL_SOURCES,
   deviceFrameSchema,
   DeviceHello,
   DeviceLog,
@@ -26,6 +29,8 @@ import {
   DEVICE_SERVICE_TYPE,
   MAX_DEVICE_MESSAGE_BYTES,
   pairingProof,
+  clipText,
+  encodeDeviceFrame,
 } from "./protocol";
 
 const artifactSchema = z.object({
@@ -163,6 +168,9 @@ export type DeviceServerOptions = {
 };
 
 /** One built source in a run's snapshot, or why it can't be loaded. */
+/** Requests about the whole run, which wait for every other to finish. */
+const RUN_OPERATIONS = new Set(["beginRun", "endRun", "plan"]);
+
 export type DeviceCatalogEntry = CatalogSource & {
   hash?: string;
   error?: string;
@@ -210,7 +218,13 @@ export async function startDeviceServer(options: DeviceServerOptions) {
   let device: WebSocket | undefined;
   let hello: DeviceHello | undefined;
   let activeRun: { id: string; lastSeen: number } | undefined;
-  let busy = false;
+  /** Requests on the device now: a source's ID, or undefined for the run's own. */
+  const inFlight = new Map<object, string | undefined>();
+  /**
+   * Verdicts being shown, by source. They hold none of the places, but their
+   * source's next request and a run-level request wait for them.
+   */
+  const verdicts = new Map<object, string>();
   let closed = false;
   const pending = new Map<string, PendingCall>();
   // A run's snapshot: rebuilding mid-run can't change a loaded bundle.
@@ -232,7 +246,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
 
   function send(frame: unknown) {
     if (device?.readyState === WebSocket.OPEN)
-      device.send(JSON.stringify(frame));
+      device.send(encodeDeviceFrame(frame));
   }
 
   /** Sends one request; `cancel` tells the device to stop working on it. */
@@ -252,6 +266,34 @@ export async function startDeviceServer(options: DeviceServerOptions) {
         cancel: () => undefined,
       };
     const id = randomUUID();
+    // Encoded up front, so a request the app couldn't read fails alone
+    // instead of breaking the connection every source shares.
+    let frame: string;
+    try {
+      frame = encodeDeviceFrame({
+        type: "request",
+        id,
+        operation,
+        payload: { ...payload, timeoutMs: deadlineMs },
+      });
+    } catch (error) {
+      return {
+        promise: Promise.reject(
+          new DeviceTestError((error as Error).message, "InvalidRequest"),
+        ),
+        cancel: () => undefined,
+      };
+    }
+    if (Buffer.byteLength(frame) > MAX_DEVICE_MESSAGE_BYTES)
+      return {
+        promise: Promise.reject(
+          new DeviceTestError(
+            "The request is too large to send to the device",
+            "RequestTooLarge",
+          ),
+        ),
+        cancel: () => undefined,
+      };
     const cancel = (error?: Error) => {
       const entry = pending.get(id);
       if (!entry) return;
@@ -276,12 +318,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
         deadlineMs + (options.deadlineGraceMs ?? DEADLINE_GRACE_MS),
       );
       pending.set(id, { resolve, reject, timer, logs: [] });
-      send({
-        type: "request",
-        id,
-        operation,
-        payload: { ...payload, timeoutMs: deadlineMs },
-      });
+      if (device?.readyState === WebSocket.OPEN) device.send(frame);
     });
     return { promise, cancel: () => cancel() };
   }
@@ -339,7 +376,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
       });
       ws.on("error", () => ws.terminate());
       ws.send(
-        JSON.stringify({
+        encodeDeviceFrame({
           type: "challenge",
           protocolVersion: DEVICE_PROTOCOL_VERSION,
           nonce: serverNonce,
@@ -429,7 +466,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
             } = frame;
             hello = rest;
             ws.send(
-              JSON.stringify({
+              encodeDeviceFrame({
                 type: "welcome",
                 protocolVersion: DEVICE_PROTOCOL_VERSION,
                 sessionId,
@@ -568,7 +605,15 @@ export async function startDeviceServer(options: DeviceServerOptions) {
       respond(response, 200, {
         device: hello ?? null,
         projectName,
-        run: activeRun ? { idleMs: Date.now() - activeRun.lastSeen } : null,
+        // Not idle while one of its requests is still running.
+        run: activeRun
+          ? {
+              idleMs:
+                inFlight.size || verdicts.size
+                  ? 0
+                  : Date.now() - activeRun.lastSeen,
+            }
+          : null,
       });
       return;
     }
@@ -576,30 +621,60 @@ export async function startDeviceServer(options: DeviceServerOptions) {
       respond(response, 404, { error: "Not found" });
       return;
     }
-    if (busy) {
-      respond(response, 409, {
-        error: "A device operation is already running",
-        name: "DeviceBusy",
-      });
-      return;
-    }
-    busy = true;
+    let held: object | undefined;
     let cancel: (() => void) | undefined;
-    // A runner that gives up mid-call stops the work on the device too.
+    let abandoned = false;
+    let runId: string | undefined;
+    // A runner that gives up mid-call stops the work on the device too, and
+    // one that gives up before it's sent (say, during a build) sends nothing.
+    // A run's start, plan or end, once sent, finishes anyway, so the server
+    // and the app agree on who owns the run.
     response.on("close", () => {
-      if (!response.writableEnded) cancel?.();
+      if (response.writableEnded) return;
+      abandoned = true;
+      cancel?.();
     });
+    // A run's start or end the device never answered may have happened
+    // there, so no one owns the run until a runner starts a new one.
+    const forgetRunIfUnsure = (error: unknown): never => {
+      // The server's watchdog, or the app's own deadline.
+      const name = (error as Error).name;
+      if (name === "DeviceTimeout" || name === "SourceTimeout") {
+        activeRun = undefined;
+        loaded.clear();
+        artifacts.clear();
+      }
+      throw error;
+    };
     const run = (
       operation: string,
       payload: Record<string, unknown>,
       deadline?: number,
     ) => {
+      if (abandoned)
+        throw new DeviceTestError("The test runner went away", "Cancelled");
       const sent = command(operation, payload, deadline);
-      cancel = sent.cancel;
+      if (!RUN_OPERATIONS.has(operation)) cancel = sent.cancel;
       return sent.promise;
     };
     try {
       const input = controlRequestSchema.parse(await readJSON(request));
+      runId = input.runId;
+      const refusal = admit(input);
+      if (refusal) throw new DeviceTestError(refusal, "DeviceBusy");
+      // A verdict touches nothing running, so it holds no place.
+      if (input.operation === "sourceResult") {
+        held = {};
+        verdicts.set(held, input.sourceId);
+      } else {
+        held = {};
+        inFlight.set(
+          held,
+          RUN_OPERATIONS.has(input.operation)
+            ? undefined
+            : (input as { sourceId: string }).sourceId,
+        );
+      }
       if (input.operation === "beginRun") {
         if (!hello)
           throw new DeviceTestError(
@@ -633,7 +708,9 @@ export async function startDeviceServer(options: DeviceServerOptions) {
             `${connected.deviceName} is connected, not simulator ${input.simulatorId}; close Suwatte there and run again`,
             "WrongDevice",
           );
-        await run("beginRun", { clean: input.clean === true });
+        await run("beginRun", { clean: input.clean === true }).catch(
+          forgetRunIfUnsure,
+        );
         catalog = snapshot.catalog;
         artifacts.clear();
         for (const [id, artifact] of snapshot.artifacts)
@@ -649,7 +726,9 @@ export async function startDeviceServer(options: DeviceServerOptions) {
           );
         activeRun.lastSeen = Date.now();
         if (input.operation === "endRun") {
-          await run("endRun", {});
+          await run("endRun", {
+            savedReport: input.savedReport === true,
+          }).catch(forgetRunIfUnsure);
           activeRun = undefined;
           loaded.clear();
           artifacts.clear();
@@ -686,6 +765,18 @@ export async function startDeviceServer(options: DeviceServerOptions) {
             .parse(result.value);
           loaded.set(input.sourceId, ready);
           respond(response, 200, { value: ready });
+        } else if (input.operation === "plan") {
+          await run("plan", { sources: input.sources });
+          respond(response, 200, { value: null });
+        } else if (input.operation === "sourceResult") {
+          const {
+            operation: _,
+            runId: __,
+            timeoutMs: deadline,
+            ...result
+          } = input;
+          await run("sourceResult", result, deadline);
+          respond(response, 200, { value: null });
         } else if (input.operation === "unload") {
           await run("unload", { sourceId: input.sourceId });
           loaded.delete(input.sourceId);
@@ -702,6 +793,20 @@ export async function startDeviceServer(options: DeviceServerOptions) {
                 sourceId: input.sourceId,
                 hash: input.hash,
               }),
+            );
+          } else if (input.operation === "check") {
+            respond(
+              response,
+              200,
+              await run(
+                "check",
+                {
+                  sourceId: input.sourceId,
+                  hash: input.hash,
+                  ...(input.hints ? { hints: input.hints } : {}),
+                },
+                input.timeoutMs ?? CHECK_TIMEOUT_MS,
+              ),
             );
           } else if (input.operation === "probePage") {
             respond(
@@ -751,15 +856,49 @@ export async function startDeviceServer(options: DeviceServerOptions) {
               logs: failure.logs,
             }
           : {};
-      respond(response, failure.name === "RunInProgress" ? 409 : 400, {
-        error: failure.message,
-        name: failure.name,
-        ...details,
-      });
+      respond(
+        response,
+        failure.name === "RunInProgress" || failure.name === "DeviceBusy"
+          ? 409
+          : 400,
+        {
+          error: failure.message,
+          name: failure.name,
+          ...details,
+        },
+      );
     } finally {
-      busy = false;
+      if (held) {
+        inFlight.delete(held);
+        verdicts.delete(held);
+      }
+      // A long check counts as activity until it ends, not from its start.
+      if (activeRun && activeRun.id === runId) activeRun.lastSeen = Date.now();
     }
   });
+
+  /**
+   * Why a request can't start now, if it can't: a run's start, plan and end
+   * run alone, a source has one request at a time, and at most
+   * DEVICE_PARALLEL_SOURCES sources are busy at once.
+   */
+  function admit(input: ControlRequest): string | undefined {
+    const active = [...inFlight.values()];
+    if (RUN_OPERATIONS.has(input.operation))
+      return active.length || verdicts.size
+        ? "Wait for the device's running requests to finish"
+        : undefined;
+    if (active.includes(undefined))
+      return "The device is starting or ending a run";
+    const sourceId = (input as { sourceId: string }).sourceId;
+    // One request per source, a verdict included.
+    if (active.includes(sourceId) || [...verdicts.values()].includes(sourceId))
+      return `${sourceId} already has a request running on the device`;
+    if (input.operation === "sourceResult") return undefined;
+    if (new Set(active).size >= DEVICE_PARALLEL_SOURCES)
+      return `The device runs at most ${DEVICE_PARALLEL_SOURCES} sources at once`;
+    return undefined;
+  }
 
   const sessionFile = path.join(
     options.root,
@@ -880,11 +1019,11 @@ async function readProjectName(root: string) {
       await fs.readFile(path.join(root, "package.json"), "utf8"),
     );
     if (typeof json.name === "string" && json.name.trim())
-      return json.name.trim().slice(0, 64) as string;
+      return clipText(json.name.trim(), 64);
   } catch {
     // Fall back to the folder name.
   }
-  return path.basename(root).slice(0, 64);
+  return clipText(path.basename(root), 64);
 }
 
 function respond(response: ServerResponse, status: number, value: unknown) {
@@ -899,9 +1038,15 @@ async function readJSON(request: IncomingMessage) {
   const chunks: Buffer[] = [];
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > 1024 * 1024) throw new Error("Control request is too large");
-    chunks.push(chunk);
+    // As large as a frame to the device: a plan of many sources is big.
+    // The rest is read but not kept, so the runner gets the answer.
+    if (size <= MAX_DEVICE_MESSAGE_BYTES) chunks.push(chunk);
   }
+  if (size > MAX_DEVICE_MESSAGE_BYTES)
+    throw new DeviceTestError(
+      "The request is too large to send to the device",
+      "RequestTooLarge",
+    );
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 function listen(
