@@ -7,17 +7,20 @@ import {
 } from "crypto";
 import fs from "fs/promises";
 import http, { IncomingMessage, ServerResponse } from "http";
+import https from "https";
 import os from "os";
 import path from "path";
 import { AddressInfo } from "net";
 import WebSocket, { WebSocketServer } from "ws";
 import { z } from "zod";
-import { CatalogManifest } from "../pipeline/types";
+import { CatalogManifest, CatalogSource } from "../pipeline/types";
+import { readDeviceIdentity } from "./certificate";
 import {
   controlRequestSchema,
   deviceFrameSchema,
   DeviceHello,
   DeviceLog,
+  DeviceErrorDetails,
   DeviceTestError,
   DEVICE_PROTOCOL_VERSION,
   DEVICE_SERVICE_TYPE,
@@ -32,6 +35,12 @@ const artifactSchema = z.object({
   environment: z.enum(["jsc", "webkit"]),
 });
 const MAX_FAILED_PAIRINGS = 5;
+const MAX_PENDING_HANDSHAKES = 4;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+/** A run that sends nothing for this long can be taken over without asking. */
+const RUN_LEASE_MS = 120_000;
+/** Extra time past a call's own deadline for the device to report it. */
+const DEADLINE_GRACE_MS = 10_000;
 
 /** Constant-time comparison of two equal-format strings. */
 export function safeEqual(actual: string | undefined, expected: string) {
@@ -44,25 +53,78 @@ export function newPairingCode() {
   return String(randomInt(0, 1_000_000)).padStart(6, "0");
 }
 
-/** The project's pairing code, kept between runs so the app reconnects without retyping it. */
-export async function readPairingCode(root: string, renew = false) {
-  const directory = path.join(root, ".suwatte");
-  const file = path.join(directory, "device.json");
-  await fs.mkdir(directory, { recursive: true });
-  if (!renew) {
-    try {
-      const stored = JSON.parse(await fs.readFile(file, "utf8"));
-      if (typeof stored.code === "string" && /^\d{6}$/.test(stored.code))
-        return stored.code as string;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+/** A device that paired with the code and now reconnects with its own token. */
+export type PairedDevice = {
+  id: string;
+  token: string;
+  name: string;
+  pairedAt: string;
+};
+export type PairingState = { code: string; devices: PairedDevice[] };
+
+const pairingStateSchema = z.object({
+  code: z.string().regex(/^\d{6}$/),
+  devices: z
+    .array(
+      z.object({
+        id: z.string().uuid(),
+        token: z.string().regex(/^[a-f0-9]{64}$/),
+        name: z.string().max(128),
+        pairedAt: z.string(),
+      }),
+    )
+    .max(32)
+    .default([]),
+});
+
+function pairingFile(root: string) {
+  return path.join(root, ".suwatte", "device.json");
+}
+
+/**
+ * The project's pairing code and paired devices. The code only pairs a new
+ * device and changes after each use; paired devices reconnect with tokens.
+ */
+export async function readPairingState(
+  root: string,
+  options: { renewCode?: boolean; forgetDevices?: boolean } = {},
+): Promise<PairingState> {
+  await fs.mkdir(path.join(root, ".suwatte"), { recursive: true });
+  let state: PairingState | undefined;
+  try {
+    const parsed = pairingStateSchema.safeParse(
+      JSON.parse(await fs.readFile(pairingFile(root), "utf8")),
+    );
+    if (parsed.success) state = parsed.data;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  const code = newPairingCode();
-  await fs.writeFile(file, JSON.stringify({ code }, null, 2) + "\n", {
+  const next: PairingState = {
+    code:
+      state && !options.renewCode ? state.code : newPairingCode(),
+    devices: options.forgetDevices ? [] : (state?.devices ?? []),
+  };
+  if (
+    !state ||
+    next.code !== state.code ||
+    next.devices.length !== state.devices.length
+  )
+    await writePairingState(root, next);
+  return next;
+}
+
+export async function writePairingState(root: string, state: PairingState) {
+  const file = pairingFile(root);
+  const temporary = `${file}.${process.pid}.tmp`;
+  await fs.writeFile(temporary, JSON.stringify(state, null, 2) + "\n", {
     mode: 0o600,
   });
-  return code;
+  await fs.rename(temporary, file);
+}
+
+/** The current pairing code, for callers that only show it. */
+export async function readPairingCode(root: string, renew = false) {
+  return (await readPairingState(root, { renewCode: renew })).code;
 }
 
 type PendingCall = {
@@ -75,40 +137,62 @@ export type DeviceServerOptions = {
   root: string;
   output: string;
   port?: number;
-  /** The pairing code; read from or saved to `.suwatte/device.json` when omitted. */
+  /** A fixed first pairing code, for tests; otherwise read from `.suwatte/device.json`. */
   code?: string;
   /** Announces the server over Bonjour so Suwatte lists it. */
   advertise?: boolean;
+  /** Deadline for operations that don't set their own. */
   timeoutMs?: number;
+  /** Extra time past a call's deadline before giving up on the device. */
+  deadlineGraceMs?: number;
+  /** Listen on loopback only, as for a simulator on this machine. */
+  loopbackOnly?: boolean;
   rebuild?: () => Promise<void>;
   onLog?: (log: DeviceLog) => void;
   onDevice?: (hello: DeviceHello | undefined) => void;
   onCodeChanged?: (code: string) => void;
 };
 
+/** One built source in a run's snapshot, or why it can't be loaded. */
+export type DeviceCatalogEntry = CatalogSource & {
+  hash?: string;
+  error?: string;
+};
+
 /**
- * Suwatte connects over the local network with a plain WebSocket, after both
- * sides prove they know the pairing code. Test runners talk to a separate
+ * Suwatte connects over TLS to a self-signed certificate it pins at first
+ * pairing, after both sides prove they know the pairing code (first time) or
+ * the device's token (after). Test runners talk to a separate
  * token-protected endpoint that only listens on loopback.
  */
 export async function startDeviceServer(options: DeviceServerOptions) {
   await fs.mkdir(path.join(options.root, ".suwatte"), { recursive: true });
   const projectName = await readProjectName(options.root);
-  let code = options.code ?? (await readPairingCode(options.root));
+  const identity = await readDeviceIdentity(options.root);
+  let pairing = await readPairingState(options.root);
+  if (options.code && options.code !== pairing.code) {
+    pairing = { ...pairing, code: options.code };
+    await writePairingState(options.root, pairing);
+  }
   let failedPairings = 0;
-  const timeoutMs = options.timeoutMs ?? 360000;
+  let lockedUntil = 0;
+  let pendingHandshakes = 0;
+  const timeoutMs = options.timeoutMs ?? 120_000;
   const controlToken = randomBytes(32).toString("hex");
   const sessionId = randomUUID();
-  const lan = http.createServer((_, response) => {
-    response.writeHead(404).end();
-  });
+  const lan = https.createServer(
+    { key: identity.key, cert: identity.cert, minVersion: "TLSv1.2" },
+    (_, response) => {
+      response.writeHead(404).end();
+    },
+  );
   const sockets = new WebSocketServer({
     noServer: true,
     maxPayload: MAX_DEVICE_MESSAGE_BYTES,
   });
   let device: WebSocket | undefined;
   let hello: DeviceHello | undefined;
-  let activeRun: string | undefined;
+  let activeRun: { id: string; lastSeen: number } | undefined;
   let busy = false;
   let closed = false;
   const pending = new Map<string, PendingCall>();
@@ -117,6 +201,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
     string,
     { script: string; hash: string; name: string; environment: string }
   >();
+  let catalog: DeviceCatalogEntry[] = [];
   const loaded = new Map<string, { hash: string; methods: string[] }>();
 
   function failPending(error: Error) {
@@ -128,73 +213,101 @@ export async function startDeviceServer(options: DeviceServerOptions) {
     loaded.clear();
   }
 
+  function send(frame: unknown) {
+    if (device?.readyState === WebSocket.OPEN)
+      device.send(JSON.stringify(frame));
+  }
+
+  /** Sends one request; `cancel` tells the device to stop working on it. */
   function command(
     operation: string,
     payload: Record<string, unknown>,
-  ): Promise<unknown> {
+    deadlineMs = timeoutMs,
+  ): { promise: Promise<unknown>; cancel: () => void } {
     if (!device || device.readyState !== WebSocket.OPEN || !hello)
-      return Promise.reject(
-        new DeviceTestError(
-          "Connect Suwatte from Settings → Advanced → Developer first",
-          "DeviceDisconnected",
-        ),
-      );
-    const id = randomUUID();
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        failPending(
+      return {
+        promise: Promise.reject(
           new DeviceTestError(
-            "Device operation timed out; reconnect before starting another run",
-            "DeviceTimeout",
+            "Connect Suwatte from Settings → Advanced → Developer first",
+            "DeviceDisconnected",
           ),
-        );
-        device?.close(1011, "Operation timed out");
-      }, timeoutMs);
-      pending.set(id, { resolve, reject, timer, logs: [] });
-      device!.send(
-        JSON.stringify({ type: "request", id, operation, payload }),
-        (error) => {
-          if (error) {
-            clearTimeout(timer);
-            pending.delete(id);
-            reject(error);
-          }
-        },
+        ),
+        cancel: () => undefined,
+      };
+    const id = randomUUID();
+    const cancel = (error?: Error) => {
+      const entry = pending.get(id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      send({ type: "cancel", id });
+      entry.reject(
+        error ?? new DeviceTestError("The test runner went away", "Cancelled"),
       );
+    };
+    const promise = new Promise((resolve, reject) => {
+      // The device enforces the deadline itself; this only catches a device
+      // that never answers. The connection stays up for the next call.
+      const timer = setTimeout(
+        () =>
+          cancel(
+            new DeviceTestError(
+              `Device didn't answer ${operation} within ${Math.round(deadlineMs / 1000)}s`,
+              "DeviceTimeout",
+            ),
+          ),
+        deadlineMs + (options.deadlineGraceMs ?? DEADLINE_GRACE_MS),
+      );
+      pending.set(id, { resolve, reject, timer, logs: [] });
+      send({
+        type: "request",
+        id,
+        operation,
+        payload: { ...payload, timeoutMs: deadlineMs },
+      });
     });
+    return { promise, cancel: () => cancel() };
   }
 
-  function rejectPairing(ws: WebSocket) {
+  async function rejectPairing(ws: WebSocket) {
     failedPairings += 1;
-    // A wrong code a few times in a row retires the code, so it can't be guessed.
-    if (failedPairings >= MAX_FAILED_PAIRINGS && !options.code) {
+    // Each miss doubles the wait before the next attempt, and a few in a row
+    // retire the code, so it can't be guessed online.
+    lockedUntil = Date.now() + Math.min(250 * 2 ** failedPairings, 30_000);
+    if (failedPairings >= MAX_FAILED_PAIRINGS) {
       failedPairings = 0;
-      void readPairingCode(options.root, true).then((renewed) => {
-        code = renewed;
-        options.onCodeChanged?.(renewed);
-      });
+      await renewCode();
     }
     ws.close(4001, "Wrong pairing code");
   }
 
+  async function renewCode() {
+    pairing = { ...pairing, code: newPairingCode() };
+    await writePairingState(options.root, pairing);
+    options.onCodeChanged?.(pairing.code);
+  }
+
   lan.on("upgrade", (request, socket, head) => {
-    if (
-      closed ||
-      request.url !== "/device" ||
-      request.headers.origin ||
-      device
-    ) {
-      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-      return;
-    }
+    const refuse = (status: string) =>
+      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+    if (closed || request.url !== "/device" || request.headers.origin)
+      return refuse("403 Forbidden");
+    if (Date.now() < lockedUntil) return refuse("429 Too Many Requests");
+    if (pendingHandshakes >= MAX_PENDING_HANDSHAKES)
+      return refuse("503 Service Unavailable");
+    pendingHandshakes += 1;
     sockets.handleUpgrade(request, socket, head, (ws) => {
-      device = ws;
       const serverNonce = randomBytes(32).toString("hex");
+      let authenticated = false;
       let alive = true;
-      const handshake = setTimeout(
-        () => ws.close(1008, "Handshake required"),
-        30000,
-      );
+      const settleHandshake = () => {
+        if (authenticated) return;
+        authenticated = true;
+        pendingHandshakes -= 1;
+      };
+      const handshake = setTimeout(() => {
+        ws.close(1008, "Handshake required");
+      }, HANDSHAKE_TIMEOUT_MS);
       const heartbeat = setInterval(() => {
         if (!alive) {
           ws.terminate();
@@ -214,32 +327,84 @@ export async function startDeviceServer(options: DeviceServerOptions) {
           nonce: serverNonce,
         }),
       );
-      ws.on("message", (data) => {
+      ws.on("message", async (data) => {
         try {
           const frame = deviceFrameSchema.parse(JSON.parse(data.toString()));
-          if (!hello) {
-            if (frame.type !== "hello") throw new Error("Expected hello");
+          if (device !== ws) {
+            if (frame.type !== "hello" || authenticated)
+              throw new Error("Expected hello");
+            const paired = frame.deviceId
+              ? pairing.devices.find((entry) => entry.id === frame.deviceId)
+              : undefined;
+            if (frame.deviceId && !paired) {
+              // This project forgot the device; it has to pair again.
+              ws.close(4003, "Pair again");
+              return;
+            }
+            const secret = paired?.token ?? pairing.code;
             const expected = pairingProof(
-              code,
+              secret,
               "device",
               serverNonce,
               frame.deviceNonce,
+              identity.fingerprint,
             );
             if (!safeEqual(frame.proof, expected)) {
-              rejectPairing(ws);
+              await rejectPairing(ws);
               return;
             }
             failedPairings = 0;
-            const { proof: _proof, deviceNonce, ...rest } = frame;
-            hello = rest;
+            settleHandshake();
             clearTimeout(handshake);
+            let issued: PairedDevice | undefined;
+            if (!paired) {
+              issued = {
+                id: randomUUID(),
+                token: randomBytes(32).toString("hex"),
+                name: frame.deviceName,
+                pairedAt: new Date().toISOString(),
+              };
+              pairing = {
+                code: newPairingCode(),
+                devices: [...pairing.devices, issued].slice(-32),
+              };
+              await writePairingState(options.root, pairing);
+              options.onCodeChanged?.(pairing.code);
+            }
+            // A newly proven device replaces a connection that went quiet.
+            const previous = device;
+            device = ws;
+            if (previous && previous !== ws) {
+              // The new connection has none of the old run's sources.
+              activeRun = undefined;
+              artifacts.clear();
+              failPending(
+                new DeviceTestError(
+                  "Suwatte reconnected; start a new run",
+                  "DeviceDisconnected",
+                ),
+              );
+              previous.close(4002, "Replaced");
+            }
+            const { proof: _proof, deviceNonce, deviceId: _id, ...rest } =
+              frame;
+            hello = rest;
             ws.send(
               JSON.stringify({
                 type: "welcome",
                 protocolVersion: DEVICE_PROTOCOL_VERSION,
                 sessionId,
                 projectName,
-                proof: pairingProof(code, "server", serverNonce, deviceNonce),
+                proof: pairingProof(
+                  secret,
+                  "server",
+                  serverNonce,
+                  deviceNonce,
+                  identity.fingerprint,
+                ),
+                ...(issued
+                  ? { device: { id: issued.id, token: issued.token } }
+                  : {}),
               }),
             );
             options.onDevice?.(hello);
@@ -256,11 +421,15 @@ export async function startDeviceServer(options: DeviceServerOptions) {
             if (!entry) return;
             clearTimeout(entry.timer);
             pending.delete(frame.id);
-            if (frame.error)
+            if (frame.error) {
+              const { name, message, ...details } = frame.error;
               entry.reject(
-                new DeviceTestError(frame.error.message, frame.error.name),
+                new DeviceTestError(message, name, {
+                  ...details,
+                  logs: entry.logs,
+                }),
               );
-            else
+            } else
               entry.resolve({
                 value: frame.result ?? null,
                 durationMs: frame.durationMs ?? 0,
@@ -272,6 +441,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
         }
       });
       ws.on("close", () => {
+        settleHandshake();
         clearTimeout(handshake);
         clearInterval(heartbeat);
         if (device !== ws) return;
@@ -291,29 +461,48 @@ export async function startDeviceServer(options: DeviceServerOptions) {
     });
   });
 
-  async function snapshotCatalog() {
-    await options.rebuild?.();
+  /** Reads every built source once; one broken bundle doesn't block the rest. */
+  async function snapshotCatalog(rebuild: boolean) {
+    if (rebuild && options.rebuild) {
+      try {
+        await options.rebuild();
+      } catch (error) {
+        throw new DeviceTestError(
+          `Build failed: ${error instanceof Error ? error.message : String(error)}`,
+          "BuildFailed",
+        );
+      }
+    }
     const manifest = JSON.parse(
       await fs.readFile(path.join(options.output, "sources.json"), "utf8"),
     ) as CatalogManifest;
     artifacts.clear();
+    catalog = [];
     for (const value of manifest.sources) {
-      const source = artifactSchema.parse(value);
-      // Catalog paths are artifact IDs; the compiler writes sources/<id>.stt.
-      const file = path.resolve(options.output, "sources", `${source.path}.stt`);
-      const relative = path.relative(path.resolve(options.output), file);
-      if (relative.startsWith("..") || path.isAbsolute(relative))
-        throw new Error("Source artifact is outside build output");
-      const bytes = await fs.readFile(file);
-      if (bytes.length > MAX_DEVICE_MESSAGE_BYTES / 2)
-        throw new Error(`Source ${source.id} is too large for device testing`);
-      const script = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      artifacts.set(source.id, {
-        script,
-        hash: createHash("sha256").update(bytes).digest("hex"),
-        name: source.name,
-        environment: source.environment,
-      });
+      const entry: DeviceCatalogEntry = { ...value };
+      catalog.push(entry);
+      try {
+        const source = artifactSchema.parse(value);
+        // Catalog paths are artifact IDs; the compiler writes sources/<id>.stt.
+        const file = path.resolve(options.output, "sources", `${source.path}.stt`);
+        const relative = path.relative(path.resolve(options.output), file);
+        if (relative.startsWith("..") || path.isAbsolute(relative))
+          throw new Error("Source artifact is outside build output");
+        const bytes = await fs.readFile(file);
+        if (bytes.length > MAX_DEVICE_MESSAGE_BYTES / 2)
+          throw new Error("Source is too large for device testing");
+        const script = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        const hash = createHash("sha256").update(bytes).digest("hex");
+        entry.hash = hash;
+        artifacts.set(source.id, {
+          script,
+          hash,
+          name: source.name,
+          environment: source.environment,
+        });
+      } catch (error) {
+        entry.error = error instanceof Error ? error.message : String(error);
+      }
     }
   }
 
@@ -326,7 +515,13 @@ export async function startDeviceServer(options: DeviceServerOptions) {
       return;
     }
     if (request.method === "GET" && request.url === "/status") {
-      respond(response, 200, { device: hello ?? null, projectName });
+      respond(response, 200, {
+        device: hello ?? null,
+        projectName,
+        run: activeRun
+          ? { idleMs: Date.now() - activeRun.lastSeen }
+          : null,
+      });
       return;
     }
     if (request.method !== "POST" || request.url !== "/command") {
@@ -336,10 +531,25 @@ export async function startDeviceServer(options: DeviceServerOptions) {
     if (busy) {
       respond(response, 409, {
         error: "A device operation is already running",
+        name: "DeviceBusy",
       });
       return;
     }
     busy = true;
+    let cancel: (() => void) | undefined;
+    // A runner that gives up mid-call stops the work on the device too.
+    response.on("close", () => {
+      if (!response.writableEnded) cancel?.();
+    });
+    const run = (
+      operation: string,
+      payload: Record<string, unknown>,
+      deadline?: number,
+    ) => {
+      const sent = command(operation, payload, deadline);
+      cancel = sent.cancel;
+      return sent.promise;
+    };
     try {
       const input = controlRequestSchema.parse(await readJSON(request));
       if (input.operation === "beginRun") {
@@ -348,33 +558,44 @@ export async function startDeviceServer(options: DeviceServerOptions) {
             "Connect Suwatte before starting tests",
             "DeviceDisconnected",
           );
-        // A new run takes over, so a runner that died mid-run never locks
-        // the session; the old run's calls are refused from here on.
-        await snapshotCatalog();
-        await command("beginRun", {});
-        activeRun = input.runId;
+        if (
+          activeRun &&
+          activeRun.id !== input.runId &&
+          Date.now() - activeRun.lastSeen < RUN_LEASE_MS &&
+          !input.takeover
+        )
+          throw new DeviceTestError(
+            "Another test run is using the device; wait for it or take it over",
+            "RunInProgress",
+          );
+        await snapshotCatalog(input.rebuild !== false);
+        await run("beginRun", { clean: input.clean === true });
+        activeRun = { id: input.runId, lastSeen: Date.now() };
         loaded.clear();
-        respond(response, 200, {
-          value: { device: hello, sources: [...artifacts.keys()] },
-        });
+        respond(response, 200, { value: { device: hello, catalog } });
       } else {
-        if (activeRun !== input.runId)
+        if (activeRun?.id !== input.runId)
           throw new DeviceTestError(
             "This test run no longer owns the session",
             "InvalidRun",
           );
+        activeRun.lastSeen = Date.now();
         if (input.operation === "endRun") {
-          await command("endRun", {});
+          await run("endRun", {});
           activeRun = undefined;
           loaded.clear();
           artifacts.clear();
           respond(response, 200, { value: null });
         } else if (input.operation === "load") {
           const artifact = artifacts.get(input.sourceId);
-          if (!artifact)
-            throw new Error(
-              `Source ${input.sourceId} is absent from the compiled catalog`,
+          if (!artifact) {
+            const entry = catalog.find((item) => item.id === input.sourceId);
+            throw new DeviceTestError(
+              entry?.error ??
+                `Source ${input.sourceId} is absent from the compiled catalog`,
+              entry ? "ArtifactError" : "NotInCatalog",
             );
+          }
           if (
             !hello!.environments.includes(
               artifact.environment as "jsc" | "webkit",
@@ -383,10 +604,11 @@ export async function startDeviceServer(options: DeviceServerOptions) {
             throw new Error(
               "The device does not support this source environment",
             );
-          const result = (await command("load", {
-            sourceId: input.sourceId,
-            ...artifact,
-          })) as { value: unknown };
+          const result = (await run(
+            "load",
+            { sourceId: input.sourceId, ...artifact },
+            input.timeoutMs,
+          )) as { value: unknown };
           const ready = z
             .object({
               sourceId: z.literal(input.sourceId),
@@ -396,6 +618,10 @@ export async function startDeviceServer(options: DeviceServerOptions) {
             .parse(result.value);
           loaded.set(input.sourceId, ready);
           respond(response, 200, { value: ready });
+        } else if (input.operation === "unload") {
+          await run("unload", { sourceId: input.sourceId });
+          loaded.delete(input.sourceId);
+          respond(response, 200, { value: null });
         } else {
           const source = loaded.get(input.sourceId);
           if (!source || source.hash !== input.hash)
@@ -404,10 +630,20 @@ export async function startDeviceServer(options: DeviceServerOptions) {
             respond(
               response,
               200,
-              await command("configure", {
+              await run("configure", {
                 sourceId: input.sourceId,
                 hash: input.hash,
               }),
+            );
+          } else if (input.operation === "probePage") {
+            respond(
+              response,
+              200,
+              await run(
+                "probePage",
+                { sourceId: input.sourceId, hash: input.hash, page: input.page },
+                input.timeoutMs,
+              ),
             );
           } else {
             if (!source.methods.includes(input.method))
@@ -418,19 +654,36 @@ export async function startDeviceServer(options: DeviceServerOptions) {
             respond(
               response,
               200,
-              await command("call", {
-                sourceId: input.sourceId,
-                hash: input.hash,
-                method: input.method,
-                arguments: input.arguments,
-              }),
+              await run(
+                "call",
+                {
+                  sourceId: input.sourceId,
+                  hash: input.hash,
+                  method: input.method,
+                  arguments: input.arguments,
+                },
+                input.timeoutMs,
+              ),
             );
           }
         }
       }
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
-      respond(response, 400, { error: failure.message, name: failure.name });
+      const details: DeviceErrorDetails =
+        failure instanceof DeviceTestError
+          ? {
+              kind: failure.kind,
+              retryAfter: failure.retryAfter,
+              status: failure.status,
+              logs: failure.logs,
+            }
+          : {};
+      respond(response, failure.name === "RunInProgress" ? 409 : 400, {
+        error: failure.message,
+        name: failure.name,
+        ...details,
+      });
     } finally {
       busy = false;
     }
@@ -450,6 +703,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
     );
     await advertiser?.stop().catch(() => undefined);
     device?.terminate();
+    for (const client of sockets.clients) client.terminate();
     sockets.close();
     lan.closeAllConnections();
     control.closeAllConnections();
@@ -465,7 +719,11 @@ export async function startDeviceServer(options: DeviceServerOptions) {
     }
   }
   try {
-    await listen(lan, options.port ?? 8765, "0.0.0.0");
+    await listen(
+      lan,
+      options.port ?? 8765,
+      options.loopbackOnly ? "127.0.0.1" : "0.0.0.0",
+    );
     await listen(control, 0, "127.0.0.1");
     const port = (lan.address() as AddressInfo).port;
     const controlURL = `http://127.0.0.1:${(control.address() as AddressInfo).port}`;
@@ -476,11 +734,16 @@ export async function startDeviceServer(options: DeviceServerOptions) {
     );
     await fs.chmod(sessionFile, 0o600);
     const serviceName = `${projectName} on ${os.hostname().replace(/\.local$/, "")}`;
-    if (options.advertise) advertiser = advertise(serviceName, port);
+    if (options.advertise && !options.loopbackOnly)
+      advertiser = advertise(serviceName, port);
     return {
       get code() {
-        return code;
+        return pairing.code;
       },
+      get device() {
+        return hello;
+      },
+      fingerprint: identity.fingerprint,
       serviceName,
       controlURL,
       controlToken,
@@ -546,7 +809,11 @@ async function readJSON(request: IncomingMessage) {
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
-function listen(server: http.Server, port: number, host: string) {
+function listen(
+  server: http.Server | https.Server,
+  port: number,
+  host: string,
+) {
   return new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => {

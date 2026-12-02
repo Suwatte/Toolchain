@@ -1,7 +1,12 @@
 import { createHmac } from "crypto";
 import { z } from "zod";
 
-export const DEVICE_PROTOCOL_VERSION = 2;
+/**
+ * 3: TLS with a pinned certificate, pairing proofs that cover its
+ * fingerprint, per-device tokens after the first pairing, call deadlines,
+ * cancel frames, unload and page probes.
+ */
+export const DEVICE_PROTOCOL_VERSION = 3;
 export const DEVICE_SERVICE_TYPE = "suwatte-dev";
 export const MAX_DEVICE_MESSAGE_BYTES = 16 * 1024 * 1024;
 
@@ -38,45 +43,79 @@ export type DeviceMethod = keyof typeof deviceMethodArity;
 export const deviceMethods = Object.keys(deviceMethodArity) as DeviceMethod[];
 
 /**
- * Both sides prove they know the pairing code without sending it: the device
- * answers the server's nonce, then the server answers the device's.
+ * Both sides prove they hold the pairing secret (the 6-digit code the first
+ * time, the device's token after that) without sending it. Each proof covers
+ * both nonces and the server certificate's fingerprint, so a proof made for
+ * one TLS connection is useless on another.
  */
 export function pairingProof(
-  code: string,
+  secret: string,
   role: "device" | "server",
   serverNonce: string,
   deviceNonce: string,
+  fingerprint: string,
 ): string {
-  return createHmac("sha256", code)
-    .update(`suwatte-dev|${role}|${serverNonce}|${deviceNonce}`)
+  return createHmac("sha256", secret)
+    .update(
+      `suwatte-dev/3|${role}|${serverNonce}|${deviceNonce}|${fingerprint}`,
+    )
     .digest("hex");
 }
 
 const hex64 = z.string().regex(/^[a-f0-9]{64}$/);
+const runId = z.string().uuid();
+const sourceId = z.string().min(1).max(256);
+/** Per-call deadline; the device cancels the call when it passes. */
+const timeoutMs = z.number().int().min(1000).max(600_000).optional();
 
 export const controlRequestSchema = z.discriminatedUnion("operation", [
-  z.object({ operation: z.literal("beginRun"), runId: z.string().uuid() }),
-  z.object({ operation: z.literal("endRun"), runId: z.string().uuid() }),
   z.object({
-    operation: z.literal("load"),
-    runId: z.string().uuid(),
-    sourceId: z.string().min(1).max(256),
+    operation: z.literal("beginRun"),
+    runId,
+    /** Rebuild before snapshotting; off when the caller just built. */
+    rebuild: z.boolean().optional(),
+    /** Clear developer sources' saved settings and stored logins first. Site cookies are shared with the app and stay. */
+    clean: z.boolean().optional(),
+    /** Take over a run another runner still holds. */
+    takeover: z.boolean().optional(),
   }),
+  z.object({ operation: z.literal("endRun"), runId }),
+  z.object({ operation: z.literal("load"), runId, sourceId, timeoutMs }),
+  z.object({ operation: z.literal("unload"), runId, sourceId }),
   z.object({
     operation: z.literal("configure"),
-    runId: z.string().uuid(),
-    sourceId: z.string().min(1).max(256),
+    runId,
+    sourceId,
     hash: hex64,
   }),
   z.object({
     operation: z.literal("call"),
-    runId: z.string().uuid(),
-    sourceId: z.string().min(1).max(256),
+    runId,
+    sourceId,
     hash: hex64,
     method: z.enum(deviceMethods as [DeviceMethod, ...DeviceMethod[]]),
     arguments: z.array(z.unknown()).max(4),
+    timeoutMs,
+  }),
+  z.object({
+    operation: z.literal("probePage"),
+    runId,
+    sourceId,
+    hash: hex64,
+    page: z.record(z.unknown()),
+    timeoutMs,
   }),
 ]);
+
+const errorSchema = z.object({
+  name: z.string().max(256),
+  message: z.string().max(65536),
+  /** A source's typed error: authRequired, rateLimited, notFound, regionBlocked, unavailable. */
+  kind: z.string().max(64).optional(),
+  retryAfter: z.number().nonnegative().optional(),
+  /** The HTTP status behind a network failure. */
+  status: z.number().int().optional(),
+});
 
 export const deviceFrameSchema = z.discriminatedUnion("type", [
   z.object({
@@ -86,13 +125,15 @@ export const deviceFrameSchema = z.discriminatedUnion("type", [
     appVersion: z.string().max(64),
     environments: z.array(z.enum(["jsc", "webkit"])).max(2),
     deviceNonce: hex64,
+    /** Absent on a first pairing; then the code is the secret. */
+    deviceId: z.string().uuid().optional(),
     proof: hex64,
   }),
   z.object({
     type: z.literal("reply"),
     id: z.string().uuid(),
     result: z.unknown().optional(),
-    error: z.object({ name: z.string(), message: z.string() }).optional(),
+    error: errorSchema.optional(),
     durationMs: z.number().nonnegative().optional(),
   }),
   z.object({
@@ -107,7 +148,7 @@ export const deviceFrameSchema = z.discriminatedUnion("type", [
 
 export type DeviceHello = Omit<
   Extract<z.infer<typeof deviceFrameSchema>, { type: "hello" }>,
-  "proof" | "deviceNonce"
+  "proof" | "deviceNonce" | "deviceId"
 >;
 export type DeviceLog = Extract<
   z.infer<typeof deviceFrameSchema>,
@@ -124,13 +165,38 @@ export type DeviceCallResult = {
   durationMs: number;
   logs: DeviceLog[];
 };
+/** What the device saw loading one page through the reader's image path. */
+export type DevicePageProbe = {
+  width: number;
+  height: number;
+  /** inline (raw or base64), client (the source's image client) or request. */
+  route: "inline" | "client" | "request";
+  redrawn: boolean;
+};
+
+export type DeviceErrorDetails = {
+  kind?: string;
+  retryAfter?: number;
+  status?: number;
+  logs?: DeviceLog[];
+};
 
 export class DeviceTestError extends Error {
+  readonly kind?: string;
+  readonly retryAfter?: number;
+  readonly status?: number;
+  readonly logs: DeviceLog[];
+
   constructor(
     message: string,
     readonly code: string = "DeviceTestError",
+    details: DeviceErrorDetails = {},
   ) {
     super(message);
     this.name = code;
+    this.kind = details.kind;
+    this.retryAfter = details.retryAfter;
+    this.status = details.status;
+    this.logs = details.logs ?? [];
   }
 }

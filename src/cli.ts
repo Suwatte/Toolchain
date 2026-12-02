@@ -4,6 +4,7 @@ import { Command } from "commander";
 import { build } from "./commands/build";
 import { serve } from "./commands/serve";
 import { dev } from "./commands/dev";
+import { test } from "./commands/test";
 
 const json = require("../package.json");
 
@@ -33,14 +34,37 @@ program
 
 program
   .command("dev")
-  .alias("d")
-  .description("Build and test sources on a device running Suwatte")
+  .description("Build and test sources in the Suwatte app on a paired device")
   .option("-p, --port <port>", "Set the device server port (default 8765)")
   .option("-f, --folder <folder>", "Set the output folder")
   .option("--no-bonjour", "Don't announce the server on the local network")
   .option("--new-code", "Replace the project's pairing code")
+  .option("--forget-devices", "Make every paired device pair again")
   .option("--timings", "Print build phase timing diagnostics")
   .action(dev);
+
+program
+  .command("test")
+  .alias("t")
+  .description(
+    "Test sources in the Suwatte app. Filters: words or globs match ids and names; lang:, env:, rating:, cap: fields; ! excludes",
+  )
+  .argument("[filters...]", "Which sources to test (default: all)")
+  .option("--device", "Run in the Suwatte app on a paired device")
+  .option("--list", "Print the sources the filters pick, then stop")
+  .option("--failed", "Only sources that failed or weren't reached in the last run")
+  .option("--clean", "Clear test sources' saved settings and stored logins first (site cookies are shared with the app and stay)")
+  .option("--takeover", "Replace another runner's active run")
+  .option("--timeout <seconds>", "Deadline for each call on the device (default 90)")
+  .option("--wait <seconds>", "How long to wait for the device to connect (default 300)")
+  .option("--report <folder>", "Where to write run reports (default .suwatte/test-runs)")
+  .option("--junit <file>", "Also write a JUnit XML report")
+  .option("--loopback", "Listen on 127.0.0.1 only, for a simulator on this computer")
+  .option("--verbose", "Print source logs while testing")
+  .option("-p, --port <port>", "Device server port when none is running (default 8765)")
+  .option("-f, --folder <folder>", "Set the output folder")
+  .option("--no-bonjour", "Don't announce the server on the local network")
+  .action(test);
 
 program.parseAsync(process.argv).catch((error: unknown) => {
   const message = error instanceof Error ? error.message : String(error);
