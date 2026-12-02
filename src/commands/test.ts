@@ -4,8 +4,12 @@ import { runBuildPipeline } from "../pipeline/runBuildPipeline";
 import { CatalogManifest } from "../pipeline/types";
 import { DeviceTestSession } from "../device";
 import { FilterError, selectSources } from "../device/filter";
-import { deviceServerRunning, hostDeviceServer, HostOptions } from "../device/host";
-import { DeviceTestError } from "../device/protocol";
+import {
+  deviceServerRunning,
+  hostDeviceServer,
+  HostOptions,
+} from "../device/host";
+import { DeviceTestError, type DeviceHello } from "../device/protocol";
 import {
   DeviceTestReport,
   newReport,
@@ -46,7 +50,8 @@ export async function test(filters: string[], options: TestCommandOptions) {
     process.exitCode = await runTests(filters, options);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = error instanceof FilterError ? EXIT.usage : EXIT.incomplete;
+    process.exitCode =
+      error instanceof FilterError ? EXIT.usage : EXIT.incomplete;
   }
 }
 
@@ -109,6 +114,7 @@ async function runTests(filters: string[], options: TestCommandOptions) {
   // Use the project's running `suwatte dev`, or host one for this run.
   let hosted: Awaited<ReturnType<typeof hostDeviceServer>> | undefined;
   let session: DeviceTestSession | undefined;
+  let simulatorId: string | undefined;
   let stopping = false;
   const interrupt = () => {
     if (stopping) process.exit(EXIT.incomplete);
@@ -117,21 +123,53 @@ async function runTests(filters: string[], options: TestCommandOptions) {
   };
   process.on("SIGINT", interrupt);
   try {
-    if (!(await deviceServerRunning(root))) {
+    if (await deviceServerRunning(root)) {
+      // Its connected device may not be the simulator asked for.
+      if (options.simulator !== undefined) {
+        console.error(
+          "`suwatte dev` already hosts the device server; stop it, or start it with --simulator instead.",
+        );
+        return EXIT.usage;
+      }
+    } else {
       hosted = await hostDeviceServer(root, {
         ...options,
         loopbackOnly: options.loopback,
         onLog: options.verbose ? undefined : () => undefined,
       });
-      if (!hosted.server.device) {
-        hosted.printPairing();
+      // A simulator run always opens the link: the device already connected
+      // may be another simulator.
+      if (!hosted.server.device || options.simulator !== undefined) {
+        await hosted.printPairing();
+        try {
+          simulatorId = await hosted.openSimulator();
+        } catch (error) {
+          console.error(error instanceof Error ? error.message : String(error));
+          return EXIT.incomplete;
+        }
         const waitSeconds = seconds(options.wait, 300);
         console.log(`Waiting up to ${waitSeconds}s for Suwatte to connect…`);
         const deadline = Date.now() + waitSeconds * 1000;
-        while (!hosted.server.device && Date.now() < deadline && !stopping)
+        const ready = () => {
+          const device = hosted!.server.device;
+          return (
+            device &&
+            (!simulatorId ||
+              device.simulatorId?.toUpperCase() === simulatorId.toUpperCase())
+          );
+        };
+        while (!ready() && Date.now() < deadline && !stopping)
           await new Promise((resolve) => setTimeout(resolve, 500));
-        if (!hosted.server.device) {
+        // A getter that the wait above changes, though TypeScript can't tell.
+        const connected = hosted.server.device as DeviceHello | undefined;
+        if (!connected) {
           console.error("No device connected.");
+          return EXIT.incomplete;
+        }
+        if (!ready()) {
+          console.error(
+            `${connected.deviceName} connected instead of simulator ${simulatorId}; close Suwatte there and run again.`,
+          );
           return EXIT.incomplete;
         }
       }
@@ -143,6 +181,8 @@ async function runTests(filters: string[], options: TestCommandOptions) {
         rebuild: !hosted,
         clean: options.clean,
         takeover: options.takeover,
+        // The server checks it again just before the run starts.
+        simulatorId,
       });
     } catch (error) {
       console.error(`Can't start the run: ${(error as Error).message}`);
@@ -170,16 +210,14 @@ async function runTests(filters: string[], options: TestCommandOptions) {
     const report: DeviceTestReport = newReport(filters);
     const status = await DeviceTestSession.status(root).catch(() => undefined);
     if (status?.device) report.device = status.device;
-    report.results = selection.map(
-      (entry): SourceTestResult => ({
-        id: entry.id,
-        name: entry.name,
-        hash: entry.hash,
-        status: "notRun",
-        ms: 0,
-        steps: [],
-      }),
-    );
+    report.results = selection.map((entry): SourceTestResult => ({
+      id: entry.id,
+      name: entry.name,
+      hash: entry.hash,
+      status: "notRun",
+      ms: 0,
+      steps: [],
+    }));
     let file = await writeReport(reportDirectory, report);
     let broken = false;
     for (const [index, entry] of selection.entries()) {

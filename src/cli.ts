@@ -40,6 +40,8 @@ program
   .option("--no-bonjour", "Don't announce the server on the local network")
   .option("--new-code", "Replace the project's pairing code")
   .option("--forget-devices", "Make every paired device pair again")
+  .option("--host <address>", "The address the pairing QR code names (default: this computer's LAN address)")
+  .option("--simulator [udid]", "Pair or reconnect the booted iOS Simulator by opening the pairing link in it")
   .option("--timings", "Print build phase timing diagnostics")
   .action(dev);
 
@@ -60,6 +62,8 @@ program
   .option("--report <folder>", "Where to write run reports (default .suwatte/test-runs)")
   .option("--junit <file>", "Also write a JUnit XML report")
   .option("--loopback", "Listen on 127.0.0.1 only, for a simulator on this computer")
+  .option("--simulator [udid]", "Pair or reconnect the booted iOS Simulator by opening the pairing link in it (implies --loopback)")
+  .option("--host <address>", "The address the pairing QR code names (default: this computer's LAN address)")
   .option("--verbose", "Print source logs while testing")
   .option("-p, --port <port>", "Device server port when none is running (default 8765)")
   .option("-f, --folder <folder>", "Set the output folder")

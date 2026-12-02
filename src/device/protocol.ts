@@ -78,6 +78,8 @@ export const controlRequestSchema = z.discriminatedUnion("operation", [
     clean: z.boolean().optional(),
     /** Take over a run another runner still holds. */
     takeover: z.boolean().optional(),
+    /** Start only on this simulator (its UDID). */
+    simulatorId: z.string().uuid().optional(),
   }),
   z.object({ operation: z.literal("endRun"), runId }),
   z.object({ operation: z.literal("load"), runId, sourceId, timeoutMs }),
@@ -127,6 +129,8 @@ export const deviceFrameSchema = z.discriminatedUnion("type", [
     deviceNonce: hex64,
     /** Absent on a first pairing; then the code is the secret. */
     deviceId: z.string().uuid().optional(),
+    /** The simulator's UDID, when Suwatte runs in one. */
+    simulatorId: z.string().uuid().optional(),
     proof: hex64,
   }),
   z.object({

@@ -53,6 +53,14 @@ export function newPairingCode() {
   return String(randomInt(0, 1_000_000)).padStart(6, "0");
 }
 
+/** How long an unused QR code can pair. */
+export const LINK_LIFETIME_MS = 10 * 60 * 1000;
+
+/** The pairing link's one-time secret: 128 bits, kept in memory only. */
+export function newLinkSecret() {
+  return randomBytes(16).toString("hex");
+}
+
 /** A device that paired with the code and now reconnects with its own token. */
 export type PairedDevice = {
   id: string;
@@ -100,8 +108,7 @@ export async function readPairingState(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const next: PairingState = {
-    code:
-      state && !options.renewCode ? state.code : newPairingCode(),
+    code: state && !options.renewCode ? state.code : newPairingCode(),
     devices: options.forgetDevices ? [] : (state?.devices ?? []),
   };
   if (
@@ -151,6 +158,8 @@ export type DeviceServerOptions = {
   onLog?: (log: DeviceLog) => void;
   onDevice?: (hello: DeviceHello | undefined) => void;
   onCodeChanged?: (code: string) => void;
+  /** How long an unused QR code can pair (default 10 minutes). */
+  linkLifetimeMs?: number;
 };
 
 /** One built source in a run's snapshot, or why it can't be loaded. */
@@ -174,6 +183,14 @@ export async function startDeviceServer(options: DeviceServerOptions) {
     pairing = { ...pairing, code: options.code };
     await writePairingState(options.root, pairing);
   }
+  // A QR code carries this instead of the code; using either retires both,
+  // and an unused one lapses, so an old screenshot can't pair.
+  let linkSecret = newLinkSecret();
+  let linkIssuedAt = Date.now();
+  const renewLink = () => {
+    linkSecret = newLinkSecret();
+    linkIssuedAt = Date.now();
+  };
   let failedPairings = 0;
   let lockedUntil = 0;
   let pendingHandshakes = 0;
@@ -282,6 +299,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
   }
 
   async function renewCode() {
+    renewLink();
     pairing = { ...pairing, code: newPairingCode() };
     await writePairingState(options.root, pairing);
     options.onCodeChanged?.(pairing.code);
@@ -341,15 +359,31 @@ export async function startDeviceServer(options: DeviceServerOptions) {
               ws.close(4003, "Pair again");
               return;
             }
-            const secret = paired?.token ?? pairing.code;
-            const expected = pairingProof(
-              secret,
-              "device",
-              serverNonce,
-              frame.deviceNonce,
-              identity.fingerprint,
-            );
-            if (!safeEqual(frame.proof, expected)) {
+            const proves = (candidate: string) =>
+              safeEqual(
+                frame.proof,
+                pairingProof(
+                  candidate,
+                  "device",
+                  serverNonce,
+                  frame.deviceNonce,
+                  identity.fingerprint,
+                ),
+              );
+            // A paired device proves its token; a new one the code or the
+            // pairing link's secret.
+            const secret = paired
+              ? proves(paired.token)
+                ? paired.token
+                : undefined
+              : [
+                  pairing.code,
+                  ...(Date.now() - linkIssuedAt <
+                  (options.linkLifetimeMs ?? LINK_LIFETIME_MS)
+                    ? [linkSecret]
+                    : []),
+                ].find(proves);
+            if (!secret) {
               await rejectPairing(ws);
               return;
             }
@@ -364,6 +398,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
                 name: frame.deviceName,
                 pairedAt: new Date().toISOString(),
               };
+              renewLink();
               pairing = {
                 code: newPairingCode(),
                 devices: [...pairing.devices, issued].slice(-32),
@@ -386,8 +421,12 @@ export async function startDeviceServer(options: DeviceServerOptions) {
               );
               previous.close(4002, "Replaced");
             }
-            const { proof: _proof, deviceNonce, deviceId: _id, ...rest } =
-              frame;
+            const {
+              proof: _proof,
+              deviceNonce,
+              deviceId: _id,
+              ...rest
+            } = frame;
             hello = rest;
             ws.send(
               JSON.stringify({
@@ -462,6 +501,10 @@ export async function startDeviceServer(options: DeviceServerOptions) {
   });
 
   /** Reads every built source once; one broken bundle doesn't block the rest. */
+  /**
+   * Builds and reads the catalog into a new snapshot. The caller installs
+   * it, so a run that fails to start leaves the active run's snapshot alone.
+   */
   async function snapshotCatalog(rebuild: boolean) {
     if (rebuild && options.rebuild) {
       try {
@@ -476,15 +519,21 @@ export async function startDeviceServer(options: DeviceServerOptions) {
     const manifest = JSON.parse(
       await fs.readFile(path.join(options.output, "sources.json"), "utf8"),
     ) as CatalogManifest;
-    artifacts.clear();
-    catalog = [];
+    const next = {
+      catalog: [] as DeviceCatalogEntry[],
+      artifacts: new Map() as typeof artifacts,
+    };
     for (const value of manifest.sources) {
       const entry: DeviceCatalogEntry = { ...value };
-      catalog.push(entry);
+      next.catalog.push(entry);
       try {
         const source = artifactSchema.parse(value);
         // Catalog paths are artifact IDs; the compiler writes sources/<id>.stt.
-        const file = path.resolve(options.output, "sources", `${source.path}.stt`);
+        const file = path.resolve(
+          options.output,
+          "sources",
+          `${source.path}.stt`,
+        );
         const relative = path.relative(path.resolve(options.output), file);
         if (relative.startsWith("..") || path.isAbsolute(relative))
           throw new Error("Source artifact is outside build output");
@@ -494,7 +543,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
         const script = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
         const hash = createHash("sha256").update(bytes).digest("hex");
         entry.hash = hash;
-        artifacts.set(source.id, {
+        next.artifacts.set(source.id, {
           script,
           hash,
           name: source.name,
@@ -504,6 +553,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
         entry.error = error instanceof Error ? error.message : String(error);
       }
     }
+    return next;
   }
 
   const control = http.createServer(async (request, response) => {
@@ -518,9 +568,7 @@ export async function startDeviceServer(options: DeviceServerOptions) {
       respond(response, 200, {
         device: hello ?? null,
         projectName,
-        run: activeRun
-          ? { idleMs: Date.now() - activeRun.lastSeen }
-          : null,
+        run: activeRun ? { idleMs: Date.now() - activeRun.lastSeen } : null,
       });
       return;
     }
@@ -568,8 +616,28 @@ export async function startDeviceServer(options: DeviceServerOptions) {
             "Another test run is using the device; wait for it or take it over",
             "RunInProgress",
           );
-        await snapshotCatalog(input.rebuild !== false);
+        const snapshot = await snapshotCatalog(input.rebuild !== false);
+        // Checked last: another device can take over during the snapshot.
+        const connected = hello as DeviceHello | undefined;
+        if (!connected)
+          throw new DeviceTestError(
+            "Connect Suwatte before starting tests",
+            "DeviceDisconnected",
+          );
+        if (
+          input.simulatorId &&
+          connected.simulatorId?.toUpperCase() !==
+            input.simulatorId.toUpperCase()
+        )
+          throw new DeviceTestError(
+            `${connected.deviceName} is connected, not simulator ${input.simulatorId}; close Suwatte there and run again`,
+            "WrongDevice",
+          );
         await run("beginRun", { clean: input.clean === true });
+        catalog = snapshot.catalog;
+        artifacts.clear();
+        for (const [id, artifact] of snapshot.artifacts)
+          artifacts.set(id, artifact);
         activeRun = { id: input.runId, lastSeen: Date.now() };
         loaded.clear();
         respond(response, 200, { value: { device: hello, catalog } });
@@ -641,7 +709,11 @@ export async function startDeviceServer(options: DeviceServerOptions) {
               200,
               await run(
                 "probePage",
-                { sourceId: input.sourceId, hash: input.hash, page: input.page },
+                {
+                  sourceId: input.sourceId,
+                  hash: input.hash,
+                  page: input.page,
+                },
                 input.timeoutMs,
               ),
             );
@@ -702,7 +774,24 @@ export async function startDeviceServer(options: DeviceServerOptions) {
       new DeviceTestError("Toolchain server stopped", "DeviceDisconnected"),
     );
     await advertiser?.stop().catch(() => undefined);
-    device?.terminate();
+    // A proper close tells the app the computer stopped on purpose, so it
+    // doesn't report a lost connection. A peer that doesn't answer in a
+    // second is cut off.
+    const open = [...sockets.clients];
+    for (const client of open) client.close(1001, "Server stopped");
+    await Promise.race([
+      Promise.all(
+        open.map(
+          (client) =>
+            new Promise<void>((resolve) =>
+              client.readyState === WebSocket.CLOSED
+                ? resolve()
+                : client.once("close", () => resolve()),
+            ),
+        ),
+      ),
+      new Promise((resolve) => setTimeout(resolve, 1000).unref()),
+    ]);
     for (const client of sockets.clients) client.terminate();
     sockets.close();
     lan.closeAllConnections();
@@ -740,6 +829,11 @@ export async function startDeviceServer(options: DeviceServerOptions) {
       get code() {
         return pairing.code;
       },
+      get linkSecret() {
+        return linkSecret;
+      },
+      /** A fresh QR secret, for when the shown one lapsed or leaked. */
+      renewLink,
       get device() {
         return hello;
       },
@@ -760,7 +854,8 @@ export async function startDeviceServer(options: DeviceServerOptions) {
 function advertise(name: string, port: number) {
   // Loaded lazily: tests and `--no-bonjour` never touch multicast.
   // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const { Bonjour } = require("bonjour-service") as typeof import("bonjour-service");
+  const { Bonjour } =
+    require("bonjour-service") as typeof import("bonjour-service");
   const bonjour = new Bonjour();
   bonjour.publish({
     name,

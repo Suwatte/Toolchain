@@ -4,10 +4,11 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { once } = require("node:events");
-const { createHash, randomBytes, X509Certificate } = require("node:crypto");
+const { createHash, randomBytes, randomUUID, X509Certificate } = require("node:crypto");
 const WebSocket = require("ws");
 const { startDeviceServer } = require("../dist/device/server");
 const { pairingProof } = require("../dist/device/protocol");
+const { pairingLink } = require("../dist/device/link");
 const { DeviceTestSession } = require("../dist/device");
 
 const CODE = "123456";
@@ -147,6 +148,48 @@ test("pairing: TLS, a one-use code, tokens after, and wrong guesses retire the c
   );
 });
 
+test("a pairing link's secret pairs one device, then it and the code both change", async (t) => {
+  const f = await fixture(t, { code: undefined });
+  const { code, linkSecret } = f.server;
+  assert.match(linkSecret, /^[a-f0-9]{32}$/);
+  const link = new URL(
+    pairingLink({ host: "127.0.0.1", port: f.server.port, secret: linkSecret, fingerprint: f.server.fingerprint, name: "Project on Mac" }),
+  );
+  assert.equal(link.protocol, "suwatte:");
+  assert.equal(link.host, "developer-pair");
+  assert.ok(!link.search.includes("+"), "spaces are percent-encoded for iOS");
+  assert.deepEqual(Object.fromEntries(link.searchParams), {
+    v: "3", host: "127.0.0.1", port: String(f.server.port), secret: linkSecret, fp: f.server.fingerprint, name: "Project on Mac",
+  });
+
+  const accepted = await pair(f, linkSecret);
+  assert.equal(accepted.outcome.type, "welcome");
+  assert.equal(
+    accepted.outcome.proof,
+    pairingProof(linkSecret, "server", accepted.challenge.nonce, accepted.deviceNonce, accepted.fingerprint),
+  );
+  assert.ok(accepted.outcome.device);
+  assert.notEqual(f.server.linkSecret, linkSecret);
+  assert.notEqual(f.server.code, code);
+  accepted.socket.close();
+  await once(accepted.socket, "close");
+  const reused = await pair(f, linkSecret);
+  assert.equal(reused.outcome.closeCode, 4001);
+});
+
+test("an unused pairing link lapses, and a renewed one works", async (t) => {
+  const f = await fixture(t, { code: undefined, linkLifetimeMs: 100 });
+  const lapsed = f.server.linkSecret;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal((await pair(f, lapsed)).outcome.closeCode, 4001);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  f.server.renewLink();
+  const fresh = await pair(f, f.server.linkSecret);
+  assert.equal(fresh.outcome.type, "welcome");
+  fresh.socket.close();
+  await once(fresh.socket, "close");
+});
+
 test("device session verifies bundles, serializes calls and preserves failures", async (t) => {
   const f = await fixture(t);
   const calls = [];
@@ -198,6 +241,12 @@ test("device session verifies bundles, serializes calls and preserves failures",
   assert.equal(loaded.delegate.getChapterText, undefined);
   // Files may rebuild, but an active run keeps using its snapshot.
   await fs.writeFile(path.join(f.output, "sources", "fixture.stt"), "changed");
+  // A run for a named simulator doesn't start on another device, nor touch
+  // the active run's snapshot when it's refused.
+  await assert.rejects(
+    DeviceTestSession.connect({ root: f.root, takeover: true, simulatorId: randomUUID() }),
+    (error) => error.name === "WrongDevice",
+  );
   await session.loadSource(f.sourceId);
   const results = await Promise.all([
     loaded.call("getContent", ["first"]),
@@ -268,4 +317,15 @@ test("disconnect and timeout end calls without replaying them", async (t) => {
       }
     });
   }
+});
+
+test("stopping the server closes the device's connection on purpose", async (t) => {
+  const f = await fixture(t);
+  const { socket, outcome } = await pair(f);
+  assert.equal(outcome.type, "welcome");
+  const closed = once(socket, "close");
+  await f.server.close();
+  const [code] = await closed;
+  // 1001, not a dropped socket, so the app knows nothing went wrong.
+  assert.equal(code, 1001);
 });

@@ -40,6 +40,8 @@ export type DeviceSessionOptions = {
   clean?: boolean;
   /** Take over a run another runner still holds. */
   takeover?: boolean;
+  /** Start only if this simulator (its UDID) is the connected device. */
+  simulatorId?: string;
 };
 
 /**
@@ -105,6 +107,7 @@ export class DeviceTestSession {
               rebuild: options.rebuild,
               clean: options.clean,
               takeover: options.takeover,
+              simulatorId: options.simulatorId,
             },
             // A run starts with a full build.
             Math.max(session.timeoutMs, 600_000),
