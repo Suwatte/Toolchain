@@ -72,7 +72,9 @@ export async function hostDeviceServer(root: string, options: HostOptions) {
         console.log(`  Certificate   ${server.fingerprint.slice(0, 16)}…`);
         console.log("");
         console.log(
-          `In Suwatte, open Settings → Advanced → Developer, choose "${server.serviceName}"`,
+          options.bonjour === false
+            ? "In Suwatte, open Settings → Advanced → Developer, type the address above"
+            : `In Suwatte, open Settings → Advanced → Developer, choose "${server.serviceName}"`,
         );
         console.log(
           "and enter the code. Paired devices reconnect without it.",
