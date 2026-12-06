@@ -33,7 +33,7 @@ const ArrayBufferSchema = z.custom<ArrayBuffer>(
 );
 
 export const URLSchema = z.string().min(10).url();
-export const JsonObjectSchema = z.record(z.unknown());
+export const JsonObjectSchema = z.record(z.string(), z.unknown());
 
 // Networking
 export const CookieSchema = z.object({
@@ -47,6 +47,7 @@ export const BasicURLSchema = z.object({
 });
 
 export const RequestHeadersSchema = z.record(
+  z.string(),
   z.union([z.string(), z.number(), z.boolean()]),
 );
 
@@ -155,7 +156,7 @@ export const ItemListRequestSchema = z.object({
 export const SearchRequestSchema = z.object({
   query: z.string().optional(),
   sort: SortSelectionSchema.optional(),
-  filters: z.record(z.unknown()).optional(),
+  filters: z.record(z.string(), z.unknown()).optional(),
   scopeId: NonEmptyStringSchema.optional(),
 });
 
@@ -333,7 +334,10 @@ export const ChapterItemSchema = z.object({
 // Acquisition
 /** A file request keeps its headers and cookies, which the app sends as given. */
 export const AcquisitionRequestSchema = NetworkRequestSchema.extend({
-  headers: z.record(z.string(), { invalid_type_error: "Acquisition header values must be strings" }).optional(),
+  headers: z.record(
+    z.string(),
+    z.string({ error: "Acquisition header values must be strings" }),
+  ).optional(),
   cookies: z.array(CookieSchema).optional(),
 }).superRefine((request, context) => {
   if (!isSafeSourceChapterResourceURL(request.url)) {
@@ -515,7 +519,7 @@ export const SearchFilterSchema = z.object({
   kind: SearchFilterKindSchema,
 });
 
-export const PopulatedFiltersSchema = z.record(z.unknown());
+export const PopulatedFiltersSchema = z.record(z.string(), z.unknown());
 
 // Form
 export const IncludeExcludeSchema = z.object({
@@ -630,7 +634,7 @@ export const UIFormSchema = z.object({
   sections: NonEmptyArray(UISectionSchema),
 });
 
-export const PopulatedFormSchema = z.record(z.unknown());
+export const PopulatedFormSchema = z.record(z.string(), z.unknown());
 
 export const UIFormActionResultSchema = z.object({
   message: z.string().optional(),
@@ -1023,7 +1027,7 @@ export const SourceVariantSchema = z.object({
   name: TitleSchema.optional(),
   languages: NonEmptyArray(NonEmptyStringSchema).optional(),
   config: SourceConfigurationSchema.optional(),
-  args: z.record(z.unknown()).optional(),
+  args: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const SourceClassSchema = FunctionSchema;

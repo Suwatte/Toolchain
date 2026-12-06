@@ -1,6 +1,6 @@
 {
   "name": "@suwatte/toolchain",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Build, validate, and test Source plugins for Suwatte",
   "homepage": "https://suwatte.mantton.com/developers/introduction/",
   "repository": {
@@ -78,7 +78,7 @@
     "serve-handler": "^6.1.5",
     "typescript": "^5.5.4",
     "ws": "^8.23.1",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.4.0",

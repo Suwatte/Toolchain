@@ -80,6 +80,7 @@ export type DeviceTestReport = {
 const inputsSchema = z.object({
   sources: z
     .record(
+      z.string(),
       z
         .object({
           /** Why this source can't be tested unattended; it's skipped. */

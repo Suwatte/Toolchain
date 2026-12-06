@@ -118,7 +118,7 @@ export class DeviceTestSession {
       options.timeoutMs ?? 90_000,
     );
     const begun = z
-      .object({ catalog: z.array(z.record(z.unknown())) })
+      .object({ catalog: z.array(z.record(z.string(), z.unknown())) })
       .passthrough()
       .parse(
         (

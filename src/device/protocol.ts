@@ -162,7 +162,7 @@ export const controlRequestSchema = z.discriminatedUnion("operation", [
     runId,
     sourceId,
     hash: hex64,
-    page: z.record(z.unknown()),
+    page: z.record(z.string(), z.unknown()),
     timeoutMs,
   }),
   /** The sources this run will test, in order, for the app's screen. */
