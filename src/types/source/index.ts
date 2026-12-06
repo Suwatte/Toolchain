@@ -4,6 +4,7 @@ export * from "./configuration";
 export * from "./content";
 export * from "./item";
 export * from "./page";
+export * from "./librarySync";
 export * from "./delegate";
 export * from "./tag";
 export * from "./updates";

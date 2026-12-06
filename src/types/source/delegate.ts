@@ -22,6 +22,13 @@ import { Redraw, RedrawImageRequest } from "./image";
 import { Destination } from "./destination";
 import { NetworkRequest } from "../networking";
 
+import type {
+  LibrarySyncPullRequest,
+  LibrarySyncPullResult,
+  LibrarySyncPushRequest,
+  LibrarySyncPushResult,
+} from "./librarySync";
+
 /**
  * Whether the source has what it needs to browse, such as a server address,
  * an API key or a sign-in.
@@ -46,61 +53,6 @@ export type ContentProgressData = {
    */
   progress?: number;
   lastReadDate?: Date;
-};
-
-export type LibrarySyncResponse = {
-  full: Item[];
-};
-
-/** One title in the user's tracker library, for a reviewed Library Sync. */
-export type LibrarySyncEntry = {
-  item: Item;
-  /** Leave it out when the tracker's status has no `TrackStatus`; the app then never changes the title's flag for it. */
-  status?: TrackStatus;
-  /** The tracker's own name for the status, such as "Considering". */
-  statusLabel?: string;
-  /** IDs the title has elsewhere, in the form other sources put in their endpoints, such as `anilist:42`. */
-  otherIds?: string[];
-  /** Other names of the title, used to suggest matches. */
-  otherTitles?: string[];
-  /** The last chapter read on the tracker. Leave it out, or send 0, when none is recorded. */
-  lastReadChapter?: number;
-};
-
-export type LibrarySyncEntries = {
-  entries: LibrarySyncEntry[];
-  /**
-   * False when entries were left out, such as titles a source setting hides.
-   * The app then never treats a missing title as removed from the tracker.
-   */
-  isComplete?: boolean;
-  /**
-   * True when entries carry `lastReadChapter` and changes can move it. The app then offers to move
-   * the side that's behind forward: it marks chapters read, or asks the source to raise the tracker's.
-   */
-  tracksProgress?: boolean;
-};
-
-/** A status the app asks the source to write for one title. */
-export type LibrarySyncChange = {
-  id: string;
-  /** Left out when the change only moves progress; keep the tracker's status. */
-  status?: TrackStatus;
-  /**
-   * Raise the tracker's progress to this chapter. Only sent to sources with `tracksProgress`.
-   * Never lower progress that is already further along.
-   */
-  lastReadChapter?: number;
-  /** Add the title to the tracker library when it isn't there; otherwise report it as failed. */
-  create: boolean;
-  /** Keep titles this adds private, where the tracker supports that. */
-  isPrivate: boolean;
-};
-
-export type LibrarySyncChangeResult = {
-  /** The IDs the tracker confirmed. */
-  applied: string[];
-  failed?: { id: string; reason?: string }[];
 };
 
 export interface Delegate {
@@ -219,24 +171,13 @@ export interface Delegate {
    */
   resolveAcquisition?(target: AcquisitionTarget): Promise<AcquisitionRequest>;
 
-  synchronizeLibrary?(
-    since: Date | string,
-    added: string[],
-    removed: string[],
-  ): Promise<LibrarySyncResponse | null>;
+  /** Reads the authenticated library without changing any entries. */
+  pullLibrarySync?(request: LibrarySyncPullRequest): Promise<LibrarySyncPullResult>;
   /**
-   * The user's whole tracker library, read without changing anything. Apps
-   * that support it show a review of every difference before anything is
-   * written, and use it instead of `synchronizeLibrary`.
+   * Verifies the expected library before writing. Creates are private and
+   * insert-only; updates enforce the observed per-field state at write time.
    */
-  getLibrarySyncEntries?(): Promise<LibrarySyncEntries>;
-  /**
-   * Writes the statuses the user approved in a Library Sync review, reporting
-   * each title. Never delete tracker entries here.
-   */
-  applyLibrarySyncChanges?(
-    changes: LibrarySyncChange[],
-  ): Promise<LibrarySyncChangeResult>;
+  pushLibrarySync?(request: LibrarySyncPushRequest): Promise<LibrarySyncPushResult>;
 
   // Events
   onContentsAddedToLibrary?(ids: string[]): Promise<void>;

@@ -16,7 +16,7 @@ test("catalog badges come from declared methods without running the source", asy
   }
   class Everything extends Base {
     async clearAuthentication() {}
-    async synchronizeLibrary() {}
+    async pullLibrarySync() {}
     async getTrackEntryPage() {}
     async getContentProgress() {}
     async getSetupState() {}

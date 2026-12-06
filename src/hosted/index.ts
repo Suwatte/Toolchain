@@ -54,9 +54,10 @@ import type {
   ItemListRequest,
   ItemPageResponse,
   Item,
-  LibrarySyncChange,
-  LibrarySyncChangeResult,
-  LibrarySyncEntries,
+  LibrarySyncPullRequest,
+  LibrarySyncPullResult,
+  LibrarySyncPushRequest,
+  LibrarySyncPushResult,
   PagedItemList,
   PopulatedForm,
   SearchOptions,
@@ -213,8 +214,8 @@ export type HostedRoutes = {
   "GET /content/{id}/progress": Route<never, ContentProgressData, "progress">;
   /** 204 on success. */
   "PUT /content/{id}/progress": Route<HostedProgressUpdate, void, "progress">;
-  "GET /library": Route<never, LibrarySyncEntries, "librarySync">;
-  "POST /library/changes": Route<LibrarySyncChange[], LibrarySyncChangeResult, "librarySync">;
+  "POST /library/pull": Route<LibrarySyncPullRequest, LibrarySyncPullResult, "librarySync">;
+  "POST /library/push": Route<LibrarySyncPushRequest, LibrarySyncPushResult, "librarySync">;
   /** 204 on success. */
   "POST /library/events": Route<HostedLibraryEvents, void, "librarySync">;
 };

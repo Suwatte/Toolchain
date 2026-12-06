@@ -371,13 +371,32 @@ test("getSetupState results are checked like other methods", async () => {
   await assert.rejects(() => loose.getSetupState(), DelegateValidationError);
 });
 
-test("library sync entries may carry reading progress, never a negative one", () => {
-  const { validateDelegateMethodResult } = require("../dist/validate");
-  const entry = (lastReadChapter) => ({ item: { id: "1", title: "One", rating: 0 }, lastReadChapter });
-  const check = (value) => () => validateDelegateMethodResult("getLibrarySyncEntries", value, "test");
+test("Library Sync preserves known zero and rejects invalid or mismatched requests", async () => {
+  const item = { id: "1", title: "One", rating: 0 };
+  const delegate = wrapDelegateWithValidation({
+    pullLibrarySync: async (request) => ({
+      scope: "ids", libraryIdentity: "user",
+      results: (request.ids ?? ["alias"]).map(requestedID => ({ requestedID, state: "present", entry: { item, chapter: 0 } })),
+    }),
+    pushLibrarySync: async () => ({
+      outcomes: [{ canonicalID: "1", kind: "update", result: "fields",
+        status: { result: "conflict" }, progress: { result: "unchanged", value: 25 } }],
+    }),
+  });
+  const value = await delegate.pullLibrarySync({ scope: "ids", ids: ["alias"] });
+  assert.equal(value.results[0].entry.chapter, 0);
+  assert.throws(() => delegate.pullLibrarySync({ scope: "ids", ids: ["alias", "alias"] }), DelegateValidationError);
+  await assert.rejects(() => delegate.pullLibrarySync({ scope: "account" }), DelegateValidationError);
 
-  assert.doesNotThrow(check({ entries: [entry(12), entry(0), entry(undefined)], tracksProgress: true }));
-  assert.throws(check({ entries: [entry(-1)], tracksProgress: true }));
+  const update = { canonicalID: "1", kind: "update", status: { value: 1, ifObserved: "planned" },
+    progress: { atLeast: 22, observedChapter: 20 } };
+  const request = { expectedLibraryIdentity: "user", changes: [update] };
+  assert.equal((await delegate.pushLibrarySync(request)).outcomes[0].progress.value, 25);
+  assert.throws(() => delegate.pushLibrarySync({ ...request, changes: [update, update] }), DelegateValidationError);
+  assert.throws(() => delegate.pushLibrarySync({ ...request,
+    changes: [{ ...update, progress: { atLeast: 10, observedChapter: 20 } }] }), DelegateValidationError);
+  await assert.rejects(() => delegate.pushLibrarySync({ ...request,
+    changes: [{ ...update, progress: { atLeast: 30, observedChapter: 20 } }] }), DelegateValidationError);
 });
 
 test("a slider is a stepper styled as one, and needs a range to slide across", () => {

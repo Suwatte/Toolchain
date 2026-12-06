@@ -31,6 +31,8 @@ export type Content = {
   summary?: string;
   additionalTitles?: string[];
   additionalDetails?: Record<string, string>;
+  /** Named catalog scores rendered together on the title profile. */
+  scores?: ContentScore[];
 
   /** Additional content sections displayed by the app. */
   genres?: Tag[];
@@ -58,6 +60,15 @@ export type Statistics = {
   favorites?: number;
   bookmarks?: number;
   views?: number;
+};
+
+export type ContentScore = {
+  title: string;
+  value: number;
+  /** The provider's full scale, when known. */
+  maximum?: number;
+  /** The public page where the provider reports this score. */
+  url?: string;
 };
 
 export type Character = {

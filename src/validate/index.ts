@@ -112,8 +112,16 @@ export const RedrawImageRequestSchema = z.object({
 });
 
 // Source config + enums
+const LibrarySyncPullScopeSchema = z.enum(["account", "library", "ids"]);
+const LibrarySyncCapabilitiesSchema = z.object({
+  pullScopes: NonEmptyArray(LibrarySyncPullScopeSchema),
+  writes: z.array(z.enum(["create", "status", "progress"])),
+  maxIDsPerPull: z.number().int().positive().optional(),
+});
+
 export const SourceConfigurationSchema = z.object({
   imageReferer: NonEmptyStringSchema.optional(),
+  librarySync: LibrarySyncCapabilitiesSchema.optional(),
   endpoint: NonEmptyArray(NonEmptyStringSchema).optional(),
   useClientForImageRequests: z.boolean().optional(),
   urlHosts: z
@@ -710,30 +718,102 @@ export const PagedItemListSchema = z.object({
   items: NonEmptyArray(ItemSchema),
 });
 
-export const LibrarySyncResponseSchema = z.object({
-  full: z.array(ItemSchema),
+const LibrarySyncChapterSchema = z.number().finite().nonnegative();
+const LibrarySyncStatusSchema = z.nativeEnum(TrackStatus).refine(status => status !== TrackStatus.UNTRACKED);
+const LibrarySyncStatusObservationSchema = z.object({
+  value: LibrarySyncStatusSchema.optional(),
+  label: z.string().optional(),
+  evidence: NonEmptyStringSchema.optional(),
+});
+const LibrarySyncEntrySchema = z.object({
+  item: ItemSchema,
+  status: LibrarySyncStatusObservationSchema.optional(),
+  chapter: LibrarySyncChapterSchema.optional(),
+  aliases: z.array(NonEmptyStringSchema).optional(),
+  otherTitles: z.array(NonEmptyStringSchema).optional(),
 });
 
-export const LibrarySyncEntriesSchema = z.object({
-  entries: z.array(
+const LibrarySyncLookupResultSchema = z.discriminatedUnion("state", [
+  z.object({ requestedID: NonEmptyStringSchema, state: z.literal("present"), entry: LibrarySyncEntrySchema }).strict(),
+  z.object({ requestedID: NonEmptyStringSchema, state: z.literal("absent"), item: ItemSchema }).strict(),
+  z.object({ requestedID: NonEmptyStringSchema, state: z.literal("unresolved") }).strict(),
+  z.object({ requestedID: NonEmptyStringSchema, state: z.literal("ambiguous") }).strict(),
+  z.object({ requestedID: NonEmptyStringSchema, state: z.literal("unavailable") }).strict(),
+]);
+
+const LibrarySyncIdentitySchema = NonEmptyStringSchema;
+const LibrarySyncExpectedStatusSchema = z.object({
+  value: LibrarySyncStatusSchema,
+  ifObserved: NonEmptyStringSchema,
+}).strict();
+const LibrarySyncExpectedProgressSchema = z.object({
+  atLeast: LibrarySyncChapterSchema,
+  observedChapter: LibrarySyncChapterSchema,
+}).strict().refine(progress => progress.atLeast >= progress.observedChapter, "Progress must only advance.");
+
+export const LibrarySyncPullRequestSchema = z.discriminatedUnion("scope", [
+  z.object({ scope: z.literal("account") }).strict(),
+  z.object({ scope: z.literal("library") }).strict(),
+  z.object({ scope: z.literal("ids"), ids: NonEmptyArray(NonEmptyStringSchema) }).strict(),
+]).refine(request => request.scope !== "ids" || new Set(request.ids).size === request.ids.length, "Duplicate tracker IDs.");
+
+export const LibrarySyncPullResultSchema = z.discriminatedUnion("scope", [
+  z.object({ scope: z.literal("account"), libraryIdentity: LibrarySyncIdentitySchema }).strict(),
+  z.object({
+    scope: z.literal("library"), libraryIdentity: LibrarySyncIdentitySchema,
+    complete: z.boolean(), entries: z.array(LibrarySyncEntrySchema),
+  }).strict(),
+  z.object({
+    scope: z.literal("ids"), libraryIdentity: LibrarySyncIdentitySchema, results: z.array(LibrarySyncLookupResultSchema),
+  }).strict(),
+]).superRefine((value, ctx) => {
+  if (value.scope === "library") {
+    flagDuplicateIds(value.entries.map(entry => entry.item.id), i => ["entries", i, "item", "id"], "tracker entry", ctx);
+  } else if (value.scope === "ids") {
+    flagDuplicateIds(value.results.map(row => row.requestedID), i => ["results", i, "requestedID"], "tracker ID", ctx);
+  }
+});
+
+const LibrarySyncChangeSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("create"), canonicalID: NonEmptyStringSchema,
+    status: LibrarySyncStatusSchema.optional(), initialChapter: LibrarySyncChapterSchema.optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("update"), canonicalID: NonEmptyStringSchema,
+    status: LibrarySyncExpectedStatusSchema.optional(), progress: LibrarySyncExpectedProgressSchema.optional(),
+  }).strict(),
+]).refine(change => change.kind === "create" || change.status != null || change.progress != null, "An update needs a field.");
+
+export const LibrarySyncPushRequestSchema = z.object({
+  expectedLibraryIdentity: LibrarySyncIdentitySchema,
+  changes: z.array(LibrarySyncChangeSchema),
+}).strict().superRefine((value, ctx) => {
+  flagDuplicateIds(value.changes.map(change => change.canonicalID), i => ["changes", i, "canonicalID"], "tracker change", ctx);
+});
+
+const librarySyncFieldOutcome = <T extends ZodTypeAny>(value: T) => z.union([
+  z.object({ result: z.enum(["applied", "unchanged"]), value }).strict(),
+  z.object({ result: z.enum(["conflict", "unsupported", "unconfirmed"]) }).strict(),
+]);
+
+export const LibrarySyncPushResultSchema = z.object({
+  outcomes: z.array(z.union([
     z.object({
-      item: ItemSchema,
-      status: z.nativeEnum(TrackStatus).optional(),
-      statusLabel: z.string().optional(),
-      otherIds: z.array(z.string()).optional(),
-      otherTitles: z.array(z.string()).optional(),
-      lastReadChapter: z.number().nonnegative().optional(),
-    }),
-  ),
-  isComplete: z.boolean().optional(),
-  tracksProgress: z.boolean().optional(),
-});
-
-export const LibrarySyncChangeResultSchema = z.object({
-  applied: z.array(z.string()),
-  failed: z
-    .array(z.object({ id: z.string(), reason: z.string().optional() }))
-    .optional(),
+      kind: z.literal("create"), canonicalID: NonEmptyStringSchema,
+      result: z.enum(["created", "alreadyExists", "unsupported", "unconfirmed"]),
+    }).strict(),
+    z.object({
+      kind: z.literal("update"), canonicalID: NonEmptyStringSchema, result: z.enum(["missing", "unconfirmed"]),
+    }).strict(),
+    z.object({
+      kind: z.literal("update"), canonicalID: NonEmptyStringSchema, result: z.literal("fields"),
+      status: librarySyncFieldOutcome(LibrarySyncStatusObservationSchema).optional(),
+      progress: librarySyncFieldOutcome(LibrarySyncChapterSchema).optional(),
+    }).strict().refine(outcome => outcome.status != null || outcome.progress != null, "An update needs a field result."),
+  ])),
+}).strict().superRefine((value, ctx) => {
+  flagDuplicateIds(value.outcomes.map(outcome => outcome.canonicalID), i => ["outcomes", i, "canonicalID"], "tracker outcome", ctx);
 });
 
 export const SortOptionsSchema = z.object({
@@ -762,6 +842,13 @@ export const WebLinkSchema = z.object({
 
 export const AdditionalDetailsSchema = z.record(z.string(), z.string());
 
+const ContentScoreSchema = z.object({
+  title: TitleSchema,
+  value: z.number().finite().nonnegative(),
+  maximum: z.number().finite().positive().optional(),
+  url: URLSchema.optional(),
+}).refine(({ value, maximum }) => maximum === undefined || value <= maximum);
+
 export const ContentSchema = z.object({
   title: TitleSchema,
   coverImage: URLSchema,
@@ -778,6 +865,7 @@ export const ContentSchema = z.object({
   summary: z.string().optional(),
   additionalTitles: NonEmptyArray(TitleSchema).optional(),
   additionalDetails: AdditionalDetailsSchema.optional(),
+  scores: NonEmptyArray(ContentScoreSchema).optional(),
   genres: NonEmptyArray(TagSchema).optional(),
   properties: NonEmptyArray(TagSectionSchema).optional(),
   collections: NonEmptyArray(ItemCollectionSchema).optional(),
@@ -914,9 +1002,13 @@ export const DelegateSchema = z.object({
   redrawImage: FunctionSchema.optional(),
   resolveAcquisition: FunctionSchema.optional(),
   getContentProgress: FunctionSchema.optional(),
-  synchronizeLibrary: FunctionSchema.optional(),
-  getLibrarySyncEntries: FunctionSchema.optional(),
-  applyLibrarySyncChanges: FunctionSchema.optional(),
+  synchronizeLibrary: z.never().optional(),
+  getLibrarySyncEntries: z.never().optional(),
+  applyLibrarySyncChanges: z.never().optional(),
+  getLibrarySyncBatch: z.never().optional(),
+  applyLibrarySyncBatch: z.never().optional(),
+  pullLibrarySync: FunctionSchema.optional(),
+  pushLibrarySync: FunctionSchema.optional(),
   onContentsAddedToLibrary: FunctionSchema.optional(),
   onContentsRemovedFromLibrary: FunctionSchema.optional(),
   onChaptersMarked: FunctionSchema.optional(),
@@ -1106,9 +1198,8 @@ export const DelegateResultSchemaMap = {
   resolveAcquisition: AcquisitionRequestSchema,
   redrawImage: z.union([RedrawSchema, z.null()]),
   getContentProgress: z.union([ContentProgressDataSchema, z.null()]),
-  synchronizeLibrary: z.union([LibrarySyncResponseSchema, z.null()]),
-  getLibrarySyncEntries: LibrarySyncEntriesSchema,
-  applyLibrarySyncChanges: LibrarySyncChangeResultSchema,
+  pullLibrarySync: LibrarySyncPullResultSchema,
+  pushLibrarySync: LibrarySyncPushResultSchema,
   getTrackEntryPage: UIFormSchema,
 } satisfies Record<string, ZodTypeAny>;
 
@@ -1181,6 +1272,43 @@ const isPromise = (value: unknown): value is Promise<unknown> =>
   value !== null &&
   typeof (value as { then?: unknown }).then === "function";
 
+/** Verify that replies describe exactly the requests given to the source. */
+const validateLibrarySyncExchange = (
+  method: string,
+  input: unknown,
+  output: unknown,
+  context: string,
+) => {
+  const invalid = () => {
+    throw new DelegateValidationError(method, context, new ZodError([{
+      code: z.ZodIssueCode.custom,
+      path: [],
+      message: "Library Sync response does not match its request.",
+    }]));
+  };
+  if (method === "pullLibrarySync") {
+    const request = input as z.infer<typeof LibrarySyncPullRequestSchema>;
+    const result = output as z.infer<typeof LibrarySyncPullResultSchema>;
+    if (request.scope !== result.scope ||
+        (request.scope === "ids" && result.scope === "ids" &&
+          (request.ids.length !== result.results.length ||
+            result.results.some(row => !request.ids.includes(row.requestedID))))) invalid();
+  } else if (method === "pushLibrarySync") {
+    const request = input as z.infer<typeof LibrarySyncPushRequestSchema>;
+    const result = output as z.infer<typeof LibrarySyncPushResultSchema>;
+    const requested = new Map(request.changes.map(change => [change.canonicalID, change]));
+    if (requested.size !== result.outcomes.length) invalid();
+    for (const row of result.outcomes) {
+      const change = requested.get(row.canonicalID);
+      if (change?.kind !== row.kind) invalid();
+      if (change?.kind !== "update" || row.kind !== "update" || row.result !== "fields") continue;
+      if (Boolean(change.status) !== Boolean(row.status) || Boolean(change.progress) !== Boolean(row.progress)) invalid();
+      if (row.status && "value" in row.status && row.status.value.value !== change.status?.value) invalid();
+      if (row.progress && "value" in row.progress && row.progress.value < (change.progress?.atLeast ?? 0)) invalid();
+    }
+  }
+};
+
 export const wrapDelegateWithValidation = <T extends Record<string, any>>(
   delegate: T,
   context: string = "delegate",
@@ -1203,15 +1331,21 @@ export const wrapDelegateWithValidation = <T extends Record<string, any>>(
 
       return (...args: unknown[]) => {
         const fn = value as (...innerArgs: unknown[]) => unknown;
+        let input: unknown = args[0];
+        const requestSchema = prop === "pullLibrarySync" ? LibrarySyncPullRequestSchema
+          : prop === "pushLibrarySync" ? LibrarySyncPushRequestSchema : undefined;
+        if (requestSchema) {
+          const request = requestSchema.safeParse(input);
+          if (!request.success) throw new DelegateValidationError(prop, context, request.error);
+          input = request.data;
+        }
         const output = Reflect.apply(fn, target, args);
 
-        const validate = (result: unknown) =>
-          requireAcquisitionResolver(
-            target,
-            prop,
-            validateDelegateMethodResult(prop as DelegateValidationMethod, result, context),
-            context,
-          );
+        const validate = (result: unknown) => {
+          const parsed = validateDelegateMethodResult(prop as DelegateValidationMethod, result, context);
+          validateLibrarySyncExchange(prop, input, parsed, context);
+          return requireAcquisitionResolver(target, prop, parsed, context);
+        };
 
         if (isPromise(output)) {
           return output.then(validate);
